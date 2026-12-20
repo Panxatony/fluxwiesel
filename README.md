@@ -19,6 +19,18 @@ it is not affiliated with FluxEngine or Greaseweazle, and their authors have not
 
 The name is German for "flux weasel".
 
+## Why this exists
+
+Pure selfishness. I had a box of old floppies, a Greaseweazle and a fairly precise idea of the
+app I wanted to use with them. That app did not exist, so I made it.
+
+I make no claim to being a serious software developer, and Fluxwiesel makes no claim to being
+serious software. It does what I need, in the way I like it, on the one drive I own. It is
+public anyway, in the hope that somebody finds an idea worth borrowing here – or at least a
+reassuring example of how far stubbornness and a weekend or two can get you.
+
+Suggestions are welcome. Promises are not included.
+
 ## Structure
 
 | Target | Contents |
