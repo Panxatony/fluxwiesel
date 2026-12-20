@@ -1,0 +1,540 @@
+import Charts
+import FluxCore
+import FluxHardware
+import SwiftUI
+
+struct ContentView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        NavigationSplitView {
+            SettingsSidebar()
+                .navigationSplitViewColumnWidth(min: 260, ideal: 290, max: 360)
+        } detail: {
+            VSplitView {
+                DiskMapView()
+                    .frame(minHeight: 220)
+                HSplitView {
+                    VStack(spacing: 0) {
+                        Picker(L("Ansicht"), selection: $model.showsFiles) {
+                            Text(L("Spur")).tag(false)
+                            Text(L("Dateien")).tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .padding([.horizontal, .top], 10)
+                        if model.showsFiles { FilesView() } else { TrackDetailView() }
+                    }
+                    .frame(minWidth: 380)
+                    LogView()
+                        .frame(minWidth: 260)
+                }
+                .frame(minHeight: 240)
+            }
+            .navigationTitle(model.endpoint?.label ?? L("Fluxwiesel"))
+            .navigationSubtitle(model.isBusy ? model.activity : summary)
+        }
+        .toolbar {
+            // Reading: the things done most.
+            ToolbarItemGroup {
+                Button(L("Lesen"), systemImage: "arrow.down.circle.fill") { model.readDisk() }
+                    .disabled(model.isBusy || model.endpoint == nil)
+                    .help(L("Diskette oder Flux-Datei lesen und dekodieren (⌘R)"))
+                    .labelStyle(.titleAndIcon)
+                Button(L("Nachlesen"), systemImage: "arrow.clockwise.circle.fill") { model.rereadBadTracks() }
+                    .disabled(model.isBusy || !model.canReread)
+                    .help(L("Nur die Spuren mit fehlerhaften Sektoren erneut lesen"))
+                    .labelStyle(.titleAndIcon)
+                Button(L("Roh lesen"), systemImage: "waveform.circle.fill") { Panels.rawRead(model) }
+                    .disabled(model.isBusy || !model.isDeviceSelected)
+                    .help(L("Flux der ganzen Diskette ohne Format und ohne Prüfung in eine Datei sichern"))
+                    .labelStyle(.titleAndIcon)
+            }
+            ToolbarSpacer(.fixed)
+            ToolbarItemGroup {
+                Button(L("Schreiben"), systemImage: "arrow.up.circle.fill") { Panels.writeDisk(model) }
+                    .disabled(model.isBusy)
+                    .help(L("Sektorabbild auf Diskette oder in eine Flux-Datei schreiben"))
+                    .labelStyle(.titleAndIcon)
+            }
+            ToolbarSpacer(.fixed)
+            ToolbarItemGroup {
+                Button(L("Abbild sichern"), systemImage: "square.and.arrow.down.fill") { Panels.saveImage(model) }
+                    .disabled(model.image == nil || model.isBusy)
+                    .help(L("Dekodiertes Sektorabbild sichern (⌘S)"))
+                    .labelStyle(.titleAndIcon)
+                Button(L("Flux sichern"), systemImage: "waveform.badge.plus") { Panels.saveFlux(model) }
+                    .disabled(!model.hasFlux || model.isBusy)
+                    .help(L("Den zuletzt gelesenen Flux als .scp oder .flux sichern"))
+                    .labelStyle(.titleAndIcon)
+            }
+            ToolbarSpacer(.fixed)
+            ToolbarItemGroup {
+                if model.isBusy {
+                    ProgressView(value: model.progress)
+                        .frame(width: 120)
+                }
+                Button(L("Stopp"), systemImage: "stop.circle.fill") { model.stop() }
+                    .disabled(!model.isBusy)
+                    .tint(.red)
+                    .help(L("Laufenden Vorgang abbrechen (⌘.)"))
+                    .labelStyle(.titleAndIcon)
+            }
+        }
+        .alert(
+            L("Fehler"), isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })
+        ) {
+            Button("OK") { model.errorMessage = nil }
+        } message: {
+            Text(model.errorMessage ?? "")
+        }
+    }
+
+    private var summary: String {
+        guard !model.tracks.isEmpty else { return model.format.summary }
+        let total = model.tracks.values.reduce(0) { $0 + $1.sectors.count }
+        return L("\(model.shownFormat.name): \(total - model.badSectors) von \(total) Sektoren in Ordnung")
+    }
+}
+
+// MARK: - Sidebar
+
+struct SettingsSidebar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        Form {
+            Section(L("Quelle / Ziel")) {
+                Picker(L("Gerät"), selection: $model.endpoint) {
+                    if model.endpoint == nil { Text(L("Keines")).tag(Endpoint?.none) }
+                    ForEach(model.devices) { device in
+                        Text(device.displayName).tag(Endpoint?.some(.device(device)))
+                    }
+                    if case .file(let url) = model.endpoint {
+                        Text(url.lastPathComponent).tag(Endpoint?.some(.file(url)))
+                    }
+                }
+                HStack {
+                    Button(L("Flux-Datei …")) { Panels.chooseFluxFile(model) }
+                    Spacer()
+                    Button(L("Geräte suchen"), systemImage: "arrow.clockwise") { model.refreshDevices() }
+                        .labelStyle(.iconOnly)
+                        .help(L("Angeschlossene Greaseweazle-Geräte neu suchen"))
+                }
+                if let status = model.selectedFirmware {
+                    if status.updateAvailable {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label(status.summary, systemImage: "arrow.down.circle.fill")
+                                .foregroundStyle(.orange)
+                            Link(L("Zur Firmware-Seite"), destination: status.releasePage ?? FirmwareCheck.releasesPage)
+                        }
+                        .font(.caption)
+                    } else {
+                        Text(status.summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if model.devices.isEmpty {
+                    Text(L("Kein Greaseweazle angeschlossen."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section(L("Format")) {
+                Picker(L("Format"), selection: $model.formatID) {
+                    ForEach(DiskFormat.all) { format in
+                        Text(format.name).tag(format.id)
+                    }
+                }
+                Text(model.format.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button(L("Format erkennen")) { model.detectFormat() }
+                    .disabled(model.endpoint == nil)
+                    .help(L("Probiert alle bekannten Formate an den ersten Spuren aus und wählt das passende"))
+            }
+
+            Section(L("Laufwerk")) {
+                Picker(L("Laufwerk"), selection: $model.drive.selection) {
+                    ForEach(DriveSettings.Selection.allCases) { selection in
+                        Text(selection.label).tag(selection)
+                    }
+                }
+                .help(L("Wie bei gw: A/B für ein PC-Kabel mit Dreher, 0–2 für ein gerades Shugart-Kabel"))
+                Picker(L("Spuren"), selection: $model.drive.density) {
+                    Text(L("80 Spuren")).tag(TrackDensity.eightyTrack)
+                    Text(L("40 Spuren")).tag(TrackDensity.fortyTrack)
+                }
+                Toggle(L("High Density (HD)"), isOn: $model.drive.highDensity)
+                Toggle(L("Flux in Archivqualität lesen"), isOn: $model.archiveQuality)
+                    .help(L("Liest zwei ganze Umdrehungen pro Spur, damit sich der Flux als SCP sichern lässt. Dauert etwa doppelt so lange."))
+                Toggle(L("Nach dem Schreiben verifizieren"), isOn: $model.verifyAfterWrite)
+                    .help(L("Liest jede geschriebene Spur zurück und vergleicht sie mit dem Abbild"))
+                Stepper(
+                    L("Umdrehungen: \(model.drive.revolutions, specifier: "%.2f")"),
+                    value: $model.drive.revolutions, in: 1.25...5, step: 0.25
+                )
+                .help(L("Wie viel pro Spur gelesen wird. 1,25 ist am schnellsten; mehr kann bei schlecht lesbaren Disketten helfen."))
+                Stepper(L("Wiederholungen: \(model.retries)"), value: $model.retries, in: 0...20)
+                Stepper(L("Nachlese-Durchgänge: \(model.rereadPasses)"), value: $model.rereadPasses, in: 1...20)
+                Stepper(
+                    L("Roh lesen bis Zylinder: \(model.rawLastCylinder)"), value: $model.rawLastCylinder, in: 34...83
+                )
+                .help(L("Die meisten Disketten enden bei 79 (oder 39); manche nutzen bis zu 83. Nicht jedes Laufwerk fährt so weit."))
+                Button(L("Umdrehungszeit messen")) { model.measureSpeed() }
+                    .disabled(model.isBusy || !model.isDeviceSelected)
+            }
+        }
+        .formStyle(.grouped)
+        .disabled(model.isBusy)
+    }
+}
+
+// MARK: - Disk map
+
+extension SectorStatus {
+    var color: Color {
+        switch self {
+        case .ok: .green
+        case .badChecksum: .red
+        case .missing: .gray
+        case .dataMissing: .orange
+        case .conflict: .purple
+        }
+    }
+}
+
+/// One column per cylinder, one row per sector, a band per side.
+struct DiskMapView: View {
+    @Environment(AppModel.self) private var model
+
+    private let labelWidth = 34.0
+    private let bandGap = 10.0
+
+    var body: some View {
+        let layout = model.shownFormat.layout
+        VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { geometry in
+                let rows = layout.sectorIDs.count
+                let cellWidth = max((geometry.size.width - labelWidth) / Double(layout.tracks), 1)
+                let bandHeight = (geometry.size.height - bandGap * Double(layout.sides - 1)) / Double(layout.sides)
+                let cellHeight = max(bandHeight / Double(max(rows, 1)), 1)
+
+                Canvas { context, _ in
+                    for head in 0..<layout.sides {
+                        let top = Double(head) * (bandHeight + bandGap)
+                        context.draw(
+                            Text("S\(head)").font(.caption).foregroundStyle(.secondary),
+                            at: CGPoint(x: labelWidth / 2, y: top + bandHeight / 2))
+                        for cylinder in 0..<layout.tracks {
+                            let location = CylinderHead(cylinder, head)
+                            let report = model.tracks[location]
+                            let x = labelWidth + Double(cylinder) * cellWidth
+                            for row in 0..<rows {
+                                let rect = CGRect(
+                                    x: x, y: top + Double(row) * cellHeight, width: cellWidth, height: cellHeight
+                                ).insetBy(dx: 0.5, dy: 0.5)
+                                let color: Color =
+                                    if let report { report.sectors[row].status.color } else {
+                                        .gray.opacity(0.18)
+                                    }
+                                context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(color))
+                            }
+                            if model.selection == location {
+                                let frame = CGRect(x: x, y: top, width: cellWidth, height: bandHeight)
+                                context.stroke(Path(frame), with: .color(.primary), lineWidth: 2)
+                            }
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    SpatialTapGesture().onEnded { tap in
+                        let cylinder = Int((tap.location.x - labelWidth) / cellWidth)
+                        let head = Int(tap.location.y / (bandHeight + bandGap))
+                        guard (0..<layout.tracks).contains(cylinder), (0..<layout.sides).contains(head) else { return }
+                        model.selection = CylinderHead(cylinder, head)
+                        let row = Int((tap.location.y - Double(head) * (bandHeight + bandGap)) / cellHeight)
+                        model.selectedSector = (0..<rows).contains(row) ? layout.sectorIDs[row] : nil
+                    })
+            }
+            HStack(spacing: 14) {
+                ForEach([SectorStatus.ok, .badChecksum, .dataMissing, .conflict, .missing], id: \.self) { status in
+                    Label {
+                        Text(status.label)
+                    } icon: {
+                        RoundedRectangle(cornerRadius: 2).fill(status.color).frame(width: 10, height: 10)
+                    }
+                }
+                Spacer()
+                Text(L("Zylinder 0 – \(layout.tracks - 1) →"))
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(12)
+    }
+}
+
+// MARK: - Track details
+
+struct TrackDetailView: View {
+    @Environment(AppModel.self) private var model
+    @State private var tab = Tab.flux
+
+    enum Tab: String, CaseIterable {
+        case flux
+        case sectors
+
+        var title: String {
+            switch self {
+            case .flux: "Flux"
+            case .sectors: L("Sektoren")
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let location = model.selection, let report = model.tracks[location] {
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(L("Spur \(location.cylinder), Seite \(location.head)")).font(.headline)
+                        Text(describe(report)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker(L("Ansicht"), selection: $tab) {
+                        ForEach(Tab.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                switch tab {
+                case .flux: FluxHistogramView(fluxmap: model.flux[report.physical])
+                case .sectors: SectorListView(report: report)
+                }
+            } else {
+                ContentUnavailableView(
+                    L("Keine Spur ausgewählt"), systemImage: "opticaldisc",
+                    description: Text(L("Lies eine Diskette oder Flux-Datei und klicke in die Karte.")))
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func describe(_ report: TrackReport) -> String {
+        var parts = [L("\(report.goodSectors)/\(report.sectors.count) Sektoren in Ordnung")]
+        if report.clockNs > 0 { parts.append(String(format: L("Takt %.2f µs"), report.clockNs / 1000)) }
+        if report.fluxDurationNs > 0 { parts.append(String(format: L("%.0f ms Flux"), report.fluxDurationNs / 1e6)) }
+        if report.attempts > 1 { parts.append(L("\(report.attempts) Leseversuche")) }
+        if report.physical != report.location { parts.append(L("physisch \(report.physical.cylinder).\(report.physical.head)")) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Distribution of the intervals between flux transitions; clean disks show
+/// two or three sharp peaks.
+struct FluxHistogramView: View {
+    var fluxmap: Fluxmap?
+
+    private struct Bucket: Identifiable {
+        var id: Int
+        var microseconds: Double
+        var count: Int
+    }
+
+    var body: some View {
+        if let fluxmap, !fluxmap.isEmpty {
+            let estimate = ClockEstimate(fluxmap)
+            let buckets = estimate.buckets.enumerated()
+                .filter { $0.element > 0 && $0.offset < 160 }
+                .map { Bucket(id: $0.offset, microseconds: Double($0.offset) * Flux.nsPerTick / 1000, count: $0.element) }
+            Chart(buckets) { bucket in
+                BarMark(
+                    x: .value(L("Intervall (µs)"), bucket.microseconds),
+                    y: .value(L("Anzahl"), bucket.count),
+                    width: .fixed(3))
+            }
+            .chartXAxisLabel(L("Abstand zwischen Flusswechseln (µs)"))
+            .chartXScale(domain: 0...(buckets.last.map { $0.microseconds + 1 } ?? 12))
+        } else {
+            ContentUnavailableView(L("Kein Flux für diese Spur"), systemImage: "waveform")
+        }
+    }
+}
+
+struct SectorListView: View {
+    @Environment(AppModel.self) private var model
+    var report: TrackReport
+
+    var body: some View {
+        @Bindable var model = model
+        HSplitView {
+            List(report.sectors, id: \.id.sector, selection: $model.selectedSector) { sector in
+                HStack {
+                    Circle().fill(sector.status.color).frame(width: 8, height: 8)
+                    Text(L("Sektor \(sector.id.sector)"))
+                    Spacer()
+                    Text(sector.status.label).foregroundStyle(.secondary)
+                }
+            }
+            .frame(minWidth: 200, maxWidth: 260)
+
+            ScrollView {
+                if let sector = report.sectors.first(where: { $0.id.sector == model.selectedSector }),
+                    !sector.data.isEmpty
+                {
+                    Text(hexDump(sector.data))
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                } else {
+                    Text(L("Sektor auswählen, um den Inhalt zu sehen."))
+                        .foregroundStyle(.secondary)
+                        .padding()
+                }
+            }
+            .frame(minWidth: 240)
+        }
+    }
+
+    private func hexDump(_ data: [UInt8]) -> String {
+        stride(from: 0, to: data.count, by: 16).map { offset in
+            let row = data[offset..<min(offset + 16, data.count)]
+            let hex = row.map { String(format: "%02x", $0) }.joined(separator: " ")
+            let text = String(row.map { (0x20..<0x7f).contains($0) ? Character(UnicodeScalar($0)) : "." })
+            return String(format: "%04x  ", offset) + hex.padding(toLength: 48, withPad: " ", startingAt: 0) + " " + text
+        }.joined(separator: "\n")
+    }
+}
+
+// MARK: - Log
+
+struct LogView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            List(model.log) { entry in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(entry.date, format: .dateTime.hour().minute().second())
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                    Text(entry.text)
+                        .foregroundStyle(entry.level == .error ? AnyShapeStyle(.red) : AnyShapeStyle(.primary))
+                        .textSelection(.enabled)
+                }
+                .font(.callout)
+                .id(entry.id)
+            }
+            .onChange(of: model.log.count) {
+                if let last = model.log.last { proxy.scrollTo(last.id, anchor: .bottom) }
+            }
+            .overlay {
+                if model.log.isEmpty {
+                    ContentUnavailableView(L("Noch keine Meldungen"), systemImage: "text.alignleft")
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Files
+
+/// The directory tree of the disk, with export.
+struct FilesView: View {
+    @Environment(AppModel.self) private var model
+    @State private var selection: Set<String> = []
+
+    private static let dates: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    var body: some View {
+        if let volume = model.volume {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(volume.name.isEmpty ? L("Ohne Namen") : volume.name).font(.headline)
+                        Text(L("\(volume.kind) · \(volume.allFiles.count) Dateien"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(L("Auswahl sichern …")) { Panels.exportFiles(model, selected(in: volume.entries)) }
+                        .disabled(selection.isEmpty)
+                    Button(L("Alle sichern …")) { Panels.exportFiles(model, volume.entries) }
+                        .disabled(volume.entries.isEmpty)
+                }
+                List(volume.entries, children: \.children, selection: $selection) { entry in
+                    HStack {
+                        Label(entry.name, systemImage: entry.isDirectory ? "folder" : "doc")
+                        Spacer()
+                        if !entry.isDirectory {
+                            Text(entry.size.formatted(.byteCount(style: .file)))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Text(entry.modified.map(Self.dates.string(from:)) ?? "")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .frame(width: 120, alignment: .trailing)
+                    }
+                }
+                .listStyle(.inset)
+            }
+            .padding(12)
+        } else {
+            ContentUnavailableView(
+                L("Kein Dateisystem"),
+                systemImage: "questionmark.folder",
+                description: Text(
+                    model.image == nil
+                        ? L("Nach dem Lesen einer Diskette erscheinen hier ihre Dateien.")
+                        : L("Auf dieser Diskette wurde kein AmigaDOS- oder FAT12-Dateisystem gefunden.")))
+        }
+    }
+
+    /// The selected entries, without those already covered by a selected
+    /// directory above them.
+    private func selected(in entries: [FileEntry]) -> [FileEntry] {
+        entries.flatMap { entry in
+            selection.contains(entry.id) ? [entry] : selected(in: entry.children ?? [])
+        }
+    }
+}
+
+// MARK: - Settings
+
+/// The settings window (⌘,).
+struct SettingsView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        Form {
+            Picker(L("Sprache"), selection: $model.language) {
+                ForEach(Language.allCases) { language in
+                    Text(language.displayName).tag(language)
+                }
+            }
+            .pickerStyle(.radioGroup)
+            Text(L("Gilt für Oberfläche, Meldungen und Protokoll. Was schon im Protokoll steht, bleibt in seiner Sprache."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+        .frame(width: 420)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
