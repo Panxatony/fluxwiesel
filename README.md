@@ -5,6 +5,8 @@ with a [Greaseweazle](https://github.com/keirf/greaseweazle): it images disks an
 back, archives raw flux, detects the disk format, and shows the files on Amiga and PC disks. It
 comes with a command line tool, `fluxwiesel-cli`.
 
+![Fluxwiesel after reading an Amiga disk: the disk map with all sectors good, the files on the disk and the log](docs/screenshot.png)
+
 Fluxwiesel is a partial port of David Given's [FluxEngine](https://github.com/davidgiven/fluxengine)
 client to Swift and, like FluxEngine, is licensed under the GPL 2.0. It is an independent project:
 it is not affiliated with FluxEngine or Greaseweazle, and their authors have not reviewed it.
