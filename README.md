@@ -23,8 +23,9 @@ The name is German for "flux weasel".
 
 ## Why this exists
 
-Pure selfishness. I had a box of old floppies, a Greaseweazle and a fairly precise idea of the
-app I wanted to use with them. That app did not exist, so I made it.
+Pure selfishness. I had a box of old floppies, a Greaseweazle and FluxEngine, and I was very
+happy with all three. Then, at some point, FluxEngine stopped working the way I knew it. The
+sensible reaction would have been to find out why. I wrote my own app instead.
 
 I make no claim to being a serious software developer, and Fluxwiesel makes no claim to being
 serious software. It does what I need, in the way I like it, on the one drive I own. It is
