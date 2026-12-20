@@ -797,6 +797,41 @@ private func makeFATDisk(file: [UInt8], nested: [UInt8]) -> [UInt8] {
     #expect(DiskFormat.guess(fileSize: 819_200, fileExtension: "st")?.id == "atarist.800")
 }
 
+@Test func scpWithoutDensityFlagIsJudgedByItsTracks() throws {
+    // Some tools leave the 96 TPI flag clear on 80-track dumps.
+    func density(lastCylinder: Int) throws -> TrackDensity? {
+        let url = temporaryURL("density\(lastCylinder).scp")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sink = SCPFluxSink(url: url, density: .fortyTrack)
+        var fluxmap = Fluxmap()
+        fluxmap.appendBits([Bool](repeating: true, count: 1000), clockNs: 2000)
+        try sink.writeFlux(CylinderHead(lastCylinder, 0), fluxmap)
+        try sink.close()
+        return try FluxFiles.openSource(url).driveDensity
+    }
+    #expect(try density(lastCylinder: 41) == .fortyTrack)
+    #expect(try density(lastCylinder: 79) == .eightyTrack)
+}
+
+@Test func imageFileIsShownLikeADiskThatWasRead() throws {
+    let layout = try #require(DiskFormat.named("amiga")).layout
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).adf")
+    defer { try? FileManager.default.removeItem(at: url) }
+
+    // A file cut off in the middle of the last track.
+    let bytes = (0..<layout.totalBytes - 3 * layout.sectorSize).map { UInt8(truncatingIfNeeded: $0 / 512) }
+    try Data(bytes).write(to: url)
+    let reports = ImageFiles.reports(of: try ImageFiles.read(url, layout: layout), layout: layout)
+
+    #expect(reports.map(\.location) == layout.logicalLocations)
+    #expect(reports.dropLast().allSatisfy { $0.isGood })
+    #expect(reports[1].sectors.map(\.id.sector) == layout.sectorIDs)
+    #expect(reports[1].sectors[0].data.first == UInt8(layout.sectorIDs.count))
+    let last = try #require(reports.last)
+    #expect(last.goodSectors == layout.sectorIDs.count - 3)
+    #expect(last.sectors.suffix(3).allSatisfy { $0.status == .missing })
+}
+
 // MARK: - Atari ST
 
 @Test func atariSTDisksWithExtraTracksAreDetected() throws {

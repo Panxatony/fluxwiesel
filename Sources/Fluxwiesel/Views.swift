@@ -32,7 +32,7 @@ struct ContentView: View {
                 }
                 .frame(minHeight: 240)
             }
-            .navigationTitle(model.endpoint?.label ?? L("Fluxwiesel"))
+            .navigationTitle(model.openedImage?.lastPathComponent ?? model.endpoint?.label ?? L("Fluxwiesel"))
             .navigationSubtitle(model.isBusy ? model.activity : summary)
         }
         .toolbar {
@@ -53,9 +53,15 @@ struct ContentView: View {
             }
             ToolbarSpacer(.fixed)
             ToolbarItemGroup {
+                Button(L("Öffnen"), systemImage: "folder.circle.fill") { Panels.openImage(model) }
+                    .disabled(model.isBusy)
+                    .help(L("Sektorabbild (.adf, .img, .st) oder Flux-Datei (.scp, .flux) öffnen und ansehen, ohne etwas zu schreiben (⌘O)"))
+                    .labelStyle(.titleAndIcon)
                 Button(L("Schreiben"), systemImage: "arrow.up.circle.fill") { Panels.writeDisk(model) }
                     .disabled(model.isBusy)
-                    .help(L("Sektorabbild auf Diskette oder in eine Flux-Datei schreiben"))
+                    .help(
+                        model.openedImage.map { L("\($0.lastPathComponent) auf Diskette oder in eine Flux-Datei schreiben") }
+                            ?? L("Sektorabbild auf Diskette oder in eine Flux-Datei schreiben"))
                     .labelStyle(.titleAndIcon)
             }
             ToolbarSpacer(.fixed)
@@ -118,6 +124,7 @@ struct SettingsSidebar: View {
                 }
                 HStack {
                     Button(L("Flux-Datei …")) { Panels.chooseFluxFile(model) }
+                        .help(L("Eine Flux-Aufnahme (.scp, .flux) statt eines Laufwerks als Quelle zum Lesen wählen"))
                     Spacer()
                     Button(L("Geräte suchen"), systemImage: "arrow.clockwise") { model.refreshDevices() }
                         .labelStyle(.iconOnly)

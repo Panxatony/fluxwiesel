@@ -163,6 +163,10 @@ which some Atari formatters leave behind, is ignored. Images use the extension `
 - **Disk contents:** after a read the app shows the directory tree under "Dateien" and copies
   files to the Mac; `fluxwiesel-cli ls -i disk.adf [-o FOLDER]` does the same for an image. AmigaDOS
   (OFS/FFS) and FAT12 (PC, Atari ST, MSX) are supported, read-only.
+- **Looking into an image:** "Öffnen" (⌘O) shows a sector image file (`.adf`, `.img`, `.st`) the
+  same way, map and files, without touching the drive; a flux file (`.scp`, `.flux`) opened there
+  becomes the source, and its format is detected and decoded. "Schreiben" then writes the opened image,
+  after asking; with no image open it asks for a file.
 
 ## What has been tested
 

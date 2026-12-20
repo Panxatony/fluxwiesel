@@ -44,6 +44,20 @@ public enum ImageFiles {
     public static func write(_ image: DiskImage, layout: DiskLayout, to url: URL) throws {
         try Data(bytes(of: image, layout: layout)).write(to: url)
     }
+
+    /// Track reports for an image that came from a file rather than a drive,
+    /// so that it can be shown like a disk that was read. Sectors the file is
+    /// too short for count as missing.
+    public static func reports(of image: DiskImage, layout: DiskLayout) -> [TrackReport] {
+        layout.logicalLocations.map { location in
+            TrackReport(
+                location: location, physical: location,
+                sectors: layout.sectorIDs.map { id in
+                    image[location.cylinder, location.head, id]
+                        ?? Sector(id: SectorID(location.cylinder, location.head, id))
+                })
+        }
+    }
 }
 
 // MARK: - Progress reporting

@@ -64,6 +64,9 @@ final class AppModel {
     var image: DiskImage?
     /// The files on the disk, if its filesystem is one we can read.
     var volume: (any DiskVolume)?
+    /// The image file on show, if the disk shown was opened from a file
+    /// rather than read. "Write" then writes this file.
+    var openedImage: URL?
     var showsFiles = false
     var shownFormat = DiskFormat.all[0]
     var selection: CylinderHead?
@@ -138,7 +141,11 @@ final class AppModel {
 
     /// Runs a blocking operation off the main actor, feeding its events back
     /// in order.
-    private func run(_ title: String, _ body: @escaping @Sendable (OperationMonitor) throws -> Outcome) {
+    /// `then` runs after the operation if it succeeded, to chain another.
+    private func run(
+        _ title: String, then: (@MainActor () -> Void)? = nil,
+        _ body: @escaping @Sendable (OperationMonitor) throws -> Outcome
+    ) {
         guard !isBusy else { return }
         isBusy = true
         activity = title
@@ -155,6 +162,7 @@ final class AppModel {
 
         Task {
             for await event in events { handle(event) }
+            var succeeded = false
             do {
                 switch try await worker.value {
                 case .read(let result):
@@ -162,14 +170,17 @@ final class AppModel {
                     lastRead = result
                     openVolume()
                     info(L("Fertig: \(result.tracks.count) Spuren, \(result.badSectors) fehlerhafte Sektoren."))
+                    succeeded = true
                 case .done(let message):
                     info(message)
+                    succeeded = true
                 case .detected(let result):
                     if let best = result.best {
                         formatID = best.id
                         info(L("Erkannt: \(best.name) – \(best.summary)"))
                         let others = result.candidates.dropFirst().map(\.format.name)
                         if !others.isEmpty { info(L("Ebenfalls passend: \(others.joined(separator: ", "))")) }
+                        succeeded = true
                     } else {
                         fail(L("Kein bekanntes Format passt zu dieser Diskette."))
                     }
@@ -178,6 +189,7 @@ final class AppModel {
                         fail(failure)
                     } else {
                         info(L("Schreiben abgeschlossen."))
+                        succeeded = true
                     }
                 }
             } catch is CancellationError {
@@ -187,6 +199,7 @@ final class AppModel {
             }
             isBusy = false
             self.worker = nil
+            if succeeded { then?() }
         }
     }
 
@@ -207,6 +220,7 @@ final class AppModel {
         image = nil
         volume = nil
         lastRead = nil
+        openedImage = nil
         selection = nil
         selectedSector = nil
         shownFormat = format
@@ -225,10 +239,10 @@ final class AppModel {
     }
 
     /// Tries every known format on the first tracks and selects the best fit.
-    func detectFormat() {
+    func detectFormat(then: (@MainActor () -> Void)? = nil) {
         guard let endpoint else { return fail(L("Bitte zuerst ein Gerät oder eine Flux-Datei auswählen.")) }
         let drive = drive
-        run(L("Erkenne Format von \(endpoint.label) …")) { monitor in
+        run(L("Erkenne Format von \(endpoint.label) …"), then: then) { monitor in
             let source = try Self.openSource(endpoint, drive: drive, monitor: monitor)
             defer { source.close() }
             return .detected(
@@ -275,6 +289,51 @@ final class AppModel {
         }
     }
 
+    /// The format a sector image file calls for, going by its size and
+    /// extension, so that an ADF isn't taken for a PC disk. Selects it.
+    func selectFormat(forImage url: URL) -> DiskFormat? {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard let guess = DiskFormat.guess(fileSize: size, fileExtension: url.pathExtension, preferred: format)
+        else {
+            fail(
+                L("\(url.lastPathComponent) (\(size) Bytes) passt zu keinem bekannten Format. Erwartet wird ein rohes Sektorabbild, z. B. 901120 Bytes für eine Amiga-Diskette."))
+            return nil
+        }
+        if guess.id != formatID {
+            formatID = guess.id
+            info(L("Format nach der Abbilddatei gewählt: \(guess.name)"))
+        }
+        return guess
+    }
+
+    /// Shows a sector image file like a disk that was read: map, sectors and
+    /// files. Touches no drive.
+    func openImage(_ url: URL) {
+        guard !isBusy else { return }
+        // A flux capture is no image, but the wish is the same: see what is
+        // on it. That takes finding its format and decoding it.
+        if FluxFileType(url: url) != nil {
+            endpoint = .file(url)
+            return detectFormat { [weak self] in self?.readDisk() }
+        }
+        guard let format = selectFormat(forImage: url) else { return }
+        do {
+            let image = try ImageFiles.read(url, layout: format.layout)
+            reset(for: format)
+            // A flux file left over as the source has nothing to do with this
+            // image; "read" and "write" should mean the drive again.
+            if case .file = endpoint { endpoint = devices.first.map { .device($0) } }
+            for report in ImageFiles.reports(of: image, layout: format.layout) { tracks[report.location] = report }
+            self.image = image
+            openedImage = url
+            selection = CylinderHead(0, 0)
+            info(L("Abbild geöffnet: \(url.lastPathComponent) (\(format.name), \(format.layout.totalBytes / 1024) kB)"))
+            openVolume()
+        } catch {
+            fail(error.localizedDescription)
+        }
+    }
+
     /// Encodes a sector image and writes it to the selected drive, or to a
     /// flux file.
     func writeDisk(imageURL: URL, to destination: Endpoint) {
@@ -283,7 +342,14 @@ final class AppModel {
         let verify = verifyAfterWrite
         var settings = DecoderSettings()
         settings.retries = retries
-        reset(for: format)
+        if imageURL == openedImage, format.id == shownFormat.id {
+            // The opened image stays on show, for another copy or a look at
+            // its files; only the map makes room for what the write reports.
+            tracks = [:]
+            flux = [:]
+        } else {
+            reset(for: format)
+        }
 
         run(L("Schreibe \(imageURL.lastPathComponent) als \(format.name) nach \(destination.label) …")) { [settings] monitor in
             let image = try ImageFiles.read(imageURL, layout: format.layout)

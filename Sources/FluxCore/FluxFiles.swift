@@ -132,7 +132,11 @@ public final class SCPFluxSource: FluxSource {
             if offset != 0 { present.append(CylinderHead(strack >> 1, strack & 1)) }
         }
         availableTracks = present
-        driveDensity = flags & SCP.flag96TPI != 0 ? .eightyTrack : .fortyTrack
+        // Not every tool that writes SCP sets the 96 TPI flag. A 48 TPI drive
+        // stops a little past cylinder 40, so tracks beyond that say more
+        // than a flag left clear.
+        let beyondFortyTracks = present.contains { $0.cylinder > 43 }
+        driveDensity = flags & SCP.flag96TPI != 0 || beyondFortyTracks ? .eightyTrack : .fortyTrack
     }
 
     public func readFlux(_ location: CylinderHead) throws -> Fluxmap {

@@ -488,5 +488,19 @@ extension L10n {
             "Language",
         "Gilt für Oberfläche, Meldungen und Protokoll. Was schon im Protokoll steht, bleibt in seiner Sprache.":
             "Applies to the interface, messages and the log. What is already in the log stays in its language.",
+        "Abbild geöffnet: %@ (%@, %@ kB)":
+            "Image opened: %@ (%@, %@ kB)",
+        "Abbild oder Flux-Datei öffnen":
+            "Open image or flux file",
+        "Abbild öffnen …":
+            "Open Image …",
+        "Öffnen":
+            "Open",
+        "Sektorabbild (.adf, .img, .st) oder Flux-Datei (.scp, .flux) öffnen und ansehen, ohne etwas zu schreiben (⌘O)":
+            "Open a sector image (.adf, .img, .st) or a flux file (.scp, .flux) and look at it without writing anything (⌘O)",
+        "%@ auf Diskette oder in eine Flux-Datei schreiben":
+            "Write %@ to a disk or into a flux file",
+        "Eine Flux-Aufnahme (.scp, .flux) statt eines Laufwerks als Quelle zum Lesen wählen":
+            "Choose a flux capture (.scp, .flux) instead of a drive as the source to read from",
     ]
 }

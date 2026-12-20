@@ -43,6 +43,9 @@ struct FluxwieselApp: App {
                 Button(L("Fehlerhafte Spuren nachlesen")) { model.rereadBadTracks() }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                     .disabled(model.isBusy || !model.canReread)
+                Button(L("Abbild öffnen …")) { Panels.openImage(model) }
+                    .keyboardShortcut("o")
+                    .disabled(model.isBusy)
                 Button(L("Abbild schreiben …")) { Panels.writeDisk(model) }
                     .keyboardShortcut("w", modifiers: [.command, .shift])
                     .disabled(model.isBusy)
@@ -117,23 +120,19 @@ enum Panels {
         }
     }
 
-    /// Asks for a sector image and writes it to the selected drive. If a flux
-    /// file is selected instead of a drive, asks where to put the flux.
+    /// Asks for a sector image or a flux file and shows it, without writing
+    /// anything.
+    static func openImage(_ model: AppModel) {
+        if let url = open(L("Abbild oder Flux-Datei öffnen"), types: [.data]) { model.openImage(url) }
+    }
+
+    /// Writes the opened sector image to the selected drive, or asks for one
+    /// if none is open. If a flux file is selected instead of a drive, asks
+    /// where to put the flux.
     static func writeDisk(_ model: AppModel) {
-        guard let imageURL = open(L("Sektorabbild zum Schreiben wählen"), types: [.data]) else { return }
-        // Pick the format the file calls for, so an ADF isn't written as a PC disk.
-        let size = (try? imageURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        guard
-            let format = DiskFormat.guess(
-                fileSize: size, fileExtension: imageURL.pathExtension, preferred: model.format)
-        else {
-            return model.fail(
-                L("\(imageURL.lastPathComponent) (\(size) Bytes) passt zu keinem bekannten Format. Erwartet wird ein rohes Sektorabbild, z. B. 901120 Bytes für eine Amiga-Diskette."))
-        }
-        if format.id != model.formatID {
-            model.formatID = format.id
-            model.info(L("Format nach der Abbilddatei gewählt: \(format.name)"))
-        }
+        guard let imageURL = model.openedImage ?? open(L("Sektorabbild zum Schreiben wählen"), types: [.data]),
+            let format = model.selectFormat(forImage: imageURL)
+        else { return }
         if case .device(let info) = model.endpoint {
             let alert = NSAlert()
             alert.alertStyle = .warning
