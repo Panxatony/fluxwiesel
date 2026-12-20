@@ -34,6 +34,34 @@ public protocol DiskVolume: Sendable {
 
 extension DiskVolume {
     public var allFiles: [FileEntry] { entries.flatMap(\.allFiles) }
+
+    /// The entry with this path, if there is one. Case is not told apart,
+    /// as on the filesystems themselves.
+    public func entry(at path: String) -> FileEntry? {
+        var level = entries
+        var found: FileEntry?
+        for part in path.split(separator: "/") {
+            guard let next = level.first(where: { $0.name.caseInsensitiveCompare(part) == .orderedSame }) else { return nil }
+            found = next
+            level = next.children ?? []
+        }
+        return found
+    }
+}
+
+/// A volume whose files can be changed. Nothing is changed in place: every
+/// change gives a new volume with its own image, so the one before stays
+/// whole, to go back to or to compare with.
+public protocol EditableVolume: DiskVolume {
+    /// The sector image this volume describes.
+    var bytes: [UInt8] { get }
+    /// Room left for file data.
+    var freeBytes: Int { get }
+    /// `directory` is where the new entry goes; nil is the root.
+    func addingFile(named name: String, data: [UInt8], modified: Date, in directory: FileEntry?) throws -> Self
+    func addingDirectory(named name: String, modified: Date, in directory: FileEntry?) throws -> Self
+    /// Removes a file, or a directory with everything in it.
+    func deleting(_ entry: FileEntry) throws -> Self
 }
 
 public enum Filesystems {
@@ -227,10 +255,12 @@ public struct FATVolume: DiskVolume {
     public private(set) var name = ""
     public private(set) var entries: [FileEntry] = []
     public private(set) var warnings: [String] = []
-    private let bytes: [UInt8]
+    public let bytes: [UInt8]
     private let sectorSize: Int
     private let clusterSize: Int
     private let fatOffset: Int
+    private let fatSize: Int
+    private let fatCopies: Int
     private let rootOffset: Int
     private let rootEntries: Int
     private let dataOffset: Int
@@ -254,6 +284,8 @@ public struct FATVolume: DiskVolume {
         self.bytes = bytes
         clusterSize = sectorsPerCluster * sectorSize
         fatOffset = reserved * sectorSize
+        fatSize = sectorsPerFAT * sectorSize
+        fatCopies = fats
         rootOffset = fatOffset + fats * sectorsPerFAT * sectorSize
         dataOffset = rootOffset + rootEntries * 32
         guard dataOffset < bytes.count else { return nil }
@@ -386,5 +418,288 @@ public struct FATVolume: DiskVolume {
         let data = try chain(from: file.locator, limit: file.size)
         guard data.count == file.size else { throw FluxError(L("\(file.name) ist unvollständig")) }
         return data
+    }
+}
+
+// MARK: - FAT12, changing
+
+extension FATVolume: EditableVolume {
+    public var freeBytes: Int {
+        (2..<(clusterCount + 2)).count { nextCluster($0) == 0 } * clusterSize
+    }
+
+    public func addingFile(
+        named name: String, data: [UInt8], modified: Date, in directory: FileEntry?
+    ) throws -> FATVolume {
+        try changed { editor in
+            let parent = try editor.table(of: directory)
+            let field = try editor.newName(name, in: parent)
+            let slot = try editor.freeSlot(in: parent, extending: directory)
+            let first = try editor.store(data)
+            editor.writeEntry(at: slot, name: field, attributes: 0x20, cluster: first, size: data.count, date: modified)
+        }
+    }
+
+    public func addingDirectory(named name: String, modified: Date, in directory: FileEntry?) throws -> FATVolume {
+        try changed { editor in
+            let parent = try editor.table(of: directory)
+            let field = try editor.newName(name, in: parent)
+            let slot = try editor.freeSlot(in: parent, extending: directory)
+            // A directory starts as one cluster holding itself and its parent.
+            let cluster = try editor.store([UInt8](repeating: 0, count: 1))
+            let start = editor.offset(of: cluster)
+            let dot = Array(".".utf8) + [UInt8](repeating: 0x20, count: 10)
+            let dotDot = Array("..".utf8) + [UInt8](repeating: 0x20, count: 9)
+            editor.writeEntry(at: start, name: dot, attributes: 0x10, cluster: cluster, size: 0, date: modified)
+            editor.writeEntry(
+                at: start + 32, name: dotDot, attributes: 0x10, cluster: directory?.locator ?? 0, size: 0,
+                date: modified)
+            editor.writeEntry(at: slot, name: field, attributes: 0x10, cluster: cluster, size: 0, date: modified)
+        }
+    }
+
+    public func deleting(_ entry: FileEntry) throws -> FATVolume {
+        try changed { editor in
+            let parent = try editor.table(of: try parentDirectory(of: entry))
+            guard
+                let slot = editor.entries(in: parent).first(where: {
+                    $0.name == entry.name && $0.cluster == entry.locator && $0.isDirectory == entry.isDirectory
+                })
+            else { throw FluxError(L("\(entry.path) wurde auf dem Datenträger nicht gefunden")) }
+            var visited: Set<Int> = []
+            try editor.free(slot, visited: &visited, depth: 0)
+        }
+    }
+
+    /// The directory an entry lies in; nil for the root.
+    private func parentDirectory(of entry: FileEntry) throws -> FileEntry? {
+        var parts = entry.path.split(separator: "/").map(String.init)
+        guard !parts.isEmpty else { throw FluxError(L("\(entry.path) wurde auf dem Datenträger nicht gefunden")) }
+        parts.removeLast()
+        var level = entries
+        var parent: FileEntry?
+        for part in parts {
+            guard let next = level.first(where: { $0.isDirectory && $0.name == part }) else {
+                throw FluxError(L("\(entry.path) wurde auf dem Datenträger nicht gefunden"))
+            }
+            parent = next
+            level = next.children ?? []
+        }
+        return parent
+    }
+
+    /// Applies a change to a copy of the image and reads the result afresh,
+    /// so that what comes back is what a reader will see.
+    private func changed(_ change: (inout Editor) throws -> Void) throws -> FATVolume {
+        // Allocating on top of a damaged structure could destroy what is
+        // still readable.
+        guard warnings.isEmpty else {
+            throw FluxError(L("Das Dateisystem ist beschädigt und wird deshalb nicht verändert"))
+        }
+        var editor = Editor(volume: self, bytes: bytes)
+        try change(&editor)
+        guard let result = FATVolume(editor.bytes) else {
+            throw FluxError(L("Die Änderung hätte das Dateisystem unlesbar gemacht"))
+        }
+        return result
+    }
+
+    /// One used directory entry, with the long-name entries before it.
+    private struct Slot {
+        var offsets: [Int]
+        var name: String
+        var short: String
+        var cluster: Int
+        var isDirectory: Bool
+    }
+
+    /// Works on a copy of the image. Layout after Microsoft's "FAT: General
+    /// Overview of On-Disk Format" (the FAT12 parts).
+    private struct Editor {
+        let volume: FATVolume
+        var bytes: [UInt8]
+
+        func offset(of cluster: Int) -> Int { volume.dataOffset + (cluster - 2) * volume.clusterSize }
+
+        func fat(_ cluster: Int) -> Int {
+            let pair = le16(bytes, volume.fatOffset + cluster * 3 / 2)
+            return cluster & 1 == 0 ? pair & 0xfff : pair >> 4
+        }
+
+        mutating func setFAT(_ cluster: Int, _ value: Int) {
+            for copy in 0..<volume.fatCopies {
+                let offset = volume.fatOffset + copy * volume.fatSize + cluster * 3 / 2
+                let old = le16(bytes, offset)
+                let new = cluster & 1 == 0 ? (old & 0xf000) | value : (old & 0x000f) | value << 4
+                bytes[offset] = UInt8(new & 0xff)
+                bytes[offset + 1] = UInt8(new >> 8)
+            }
+        }
+
+        /// The clusters of a chain, in order.
+        func chain(from first: Int) throws -> [Int] {
+            var clusters: [Int] = []
+            var cluster = first
+            while cluster >= 2, cluster < 0xff8 {
+                guard cluster < volume.clusterCount + 2, clusters.count <= volume.clusterCount else {
+                    throw FluxError(L("Fehlerhafte Clusterkette"))
+                }
+                clusters.append(cluster)
+                cluster = fat(cluster)
+            }
+            return clusters
+        }
+
+        /// Offsets of the 32-byte entries of a directory.
+        func table(of directory: FileEntry?) throws -> [Int] {
+            guard let directory else {
+                return (0..<volume.rootEntries).map { volume.rootOffset + $0 * 32 }
+            }
+            guard directory.isDirectory else { throw FluxError(L("\(directory.name) ist kein Verzeichnis")) }
+            return try chain(from: directory.locator).flatMap { cluster in
+                stride(from: offset(of: cluster), to: offset(of: cluster) + volume.clusterSize, by: 32)
+            }
+        }
+
+        /// The entries in use, read the way the volume reads them.
+        func entries(in table: [Int]) -> [Slot] {
+            var found: [Slot] = []
+            var longName: [UInt16] = []
+            var longOffsets: [Int] = []
+            for offset in table {
+                let first = bytes[offset]
+                let attributes = bytes[offset + 11]
+                if first == 0 { break }
+                if first == 0xe5 {
+                    longName = []
+                    longOffsets = []
+                    continue
+                }
+                if attributes == 0x0f {
+                    let piece = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].map { UInt16(le16(bytes, offset + $0)) }
+                    if first & 0x40 != 0 {
+                        longName = []
+                        longOffsets = []
+                    }
+                    longName = piece + longName
+                    longOffsets.append(offset)
+                    continue
+                }
+                defer {
+                    longName = []
+                    longOffsets = []
+                }
+                if attributes & 0x08 != 0 { continue }
+                let short = FATVolume.shortName(bytes[offset..<(offset + 32)])
+                let long = String(decoding: longName.prefix { $0 != 0 && $0 != 0xffff }, as: UTF16.self)
+                found.append(
+                    Slot(
+                        offsets: longOffsets + [offset], name: long.isEmpty ? short : long, short: short,
+                        cluster: le16(bytes, offset + 26), isDirectory: attributes & 0x10 != 0))
+            }
+            return found
+        }
+
+        /// Checks a new name and returns it as the 11 bytes of an entry.
+        /// Only plain 8.3 names are written; lower case becomes upper case,
+        /// as DOS itself does, and anything else that doesn't fit is refused
+        /// rather than bent into shape.
+        func newName(_ name: String, in table: [Int]) throws -> [UInt8] {
+            let upper = name.uppercased()
+            let parts = upper.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+            let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'()-@^_`{}~".utf8)
+            guard (1...2).contains(parts.count), (1...8).contains(parts[0].utf8.count),
+                parts.count == 1 || (1...3).contains(parts[1].utf8.count),
+                upper.utf8.allSatisfy({ allowed.contains($0) || $0 == UInt8(ascii: ".") })
+            else {
+                throw FluxError(
+                    L("„\(name)“ passt nicht in einen DOS-Namen: höchstens 8 Zeichen, ein Punkt und 3 Zeichen Endung, ohne Leerzeichen und Umlaute"))
+            }
+            let taken = entries(in: table).contains { $0.short.uppercased() == upper || $0.name.uppercased() == upper }
+            guard !taken else { throw FluxError(L("„\(name)“ gibt es dort schon")) }
+            func padded(_ text: String, _ length: Int) -> [UInt8] {
+                Array(text.utf8) + [UInt8](repeating: 0x20, count: length - text.utf8.count)
+            }
+            return padded(parts[0], 8) + padded(parts.count == 2 ? parts[1] : "", 3)
+        }
+
+        /// An unused entry in a directory. A subdirectory that is full grows
+        /// by a cluster; the root cannot.
+        mutating func freeSlot(in table: [Int], extending directory: FileEntry?) throws -> Int {
+            for (index, offset) in table.enumerated() {
+                if bytes[offset] == 0xe5 { return offset }
+                if bytes[offset] == 0 {
+                    // This was the end mark; the entry after it takes over.
+                    if index + 1 < table.count { bytes[table[index + 1]] = 0 }
+                    return offset
+                }
+            }
+            guard let directory else { throw FluxError(L("Das Hauptverzeichnis ist voll")) }
+            guard let last = try chain(from: directory.locator).last else {
+                throw FluxError(L("Fehlerhafte Clusterkette"))
+            }
+            let added = try store([UInt8](repeating: 0, count: 1))
+            setFAT(last, added)
+            return offset(of: added)
+        }
+
+        /// Puts data into free clusters and returns the first; 0 for no data,
+        /// which is how an empty file is recorded.
+        mutating func store(_ data: [UInt8]) throws -> Int {
+            let needed = (data.count + volume.clusterSize - 1) / volume.clusterSize
+            var clusters: [Int] = []
+            for cluster in 2..<(volume.clusterCount + 2) where clusters.count < needed && fat(cluster) == 0 {
+                clusters.append(cluster)
+            }
+            guard clusters.count == needed else {
+                throw FluxError(L("Auf dem Datenträger ist nicht genug Platz"))
+            }
+            for (index, cluster) in clusters.enumerated() {
+                let piece = data.dropFirst(index * volume.clusterSize).prefix(volume.clusterSize)
+                let start = offset(of: cluster)
+                bytes.replaceSubrange(
+                    start..<(start + volume.clusterSize),
+                    with: piece + [UInt8](repeating: 0, count: volume.clusterSize - piece.count))
+                setFAT(cluster, index + 1 < clusters.count ? clusters[index + 1] : 0xfff)
+            }
+            return clusters.first ?? 0
+        }
+
+        mutating func writeEntry(at offset: Int, name: [UInt8], attributes: UInt8, cluster: Int, size: Int, date: Date) {
+            var entry = [UInt8](repeating: 0, count: 32)
+            entry.replaceSubrange(0..<11, with: name)
+            entry[11] = attributes
+            let parts = Calendar(identifier: .gregorian).dateComponents(
+                [.year, .month, .day, .hour, .minute, .second], from: date)
+            // DOS dates start in 1980 and have seven bits for the year.
+            let year = min(max((parts.year ?? 1980) - 1980, 0), 127)
+            let packedDate = year << 9 | (parts.month ?? 1) << 5 | (parts.day ?? 1)
+            let packedTime = (parts.hour ?? 0) << 11 | (parts.minute ?? 0) << 5 | (parts.second ?? 0) / 2
+            for (position, value) in [(22, packedTime), (24, packedDate), (26, cluster)] {
+                entry[position] = UInt8(value & 0xff)
+                entry[position + 1] = UInt8(value >> 8 & 0xff)
+            }
+            for byte in 0..<4 { entry[28 + byte] = UInt8(size >> (8 * byte) & 0xff) }
+            bytes.replaceSubrange(offset..<(offset + 32), with: entry)
+        }
+
+        /// Releases an entry: its clusters, for a directory everything below
+        /// it first, and then its place in the directory.
+        mutating func free(_ slot: Slot, visited: inout Set<Int>, depth: Int) throws {
+            let clusters = try chain(from: slot.cluster)
+            if slot.isDirectory {
+                guard depth < 32, visited.insert(slot.cluster).inserted else {
+                    throw FluxError(L("Fehlerhafte Clusterkette"))
+                }
+                let table = clusters.flatMap { cluster in
+                    stride(from: offset(of: cluster), to: offset(of: cluster) + volume.clusterSize, by: 32)
+                }
+                for child in entries(in: table) where child.short != "." && child.short != ".." {
+                    try free(child, visited: &visited, depth: depth + 1)
+                }
+            }
+            clusters.forEach { setFAT($0, 0) }
+            slot.offsets.forEach { bytes[$0] = 0xe5 }
+        }
     }
 }

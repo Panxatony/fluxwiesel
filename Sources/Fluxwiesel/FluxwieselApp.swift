@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 @main
 struct FluxwieselApp: App {
     @State private var model = AppModel()
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
 
     init() {
         // When started from the command line (swift run) there is no app
@@ -13,6 +14,8 @@ struct FluxwieselApp: App {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate()
     }
+
+    private func connectDelegate() { AppDelegate.model = model }
 
     var body: some Scene {
         // Reading the language here makes menus and windows follow a change.
@@ -22,6 +25,7 @@ struct FluxwieselApp: App {
                 .environment(model)
                 .frame(minWidth: 980, minHeight: 640)
                 .id(language)
+                .onAppear { connectDelegate() }
         }
         Settings {
             SettingsView()
@@ -34,7 +38,7 @@ struct FluxwieselApp: App {
                 Button(L("Format erkennen")) { model.detectFormat() }
                     .keyboardShortcut("e")
                     .disabled(model.isBusy || model.endpoint == nil)
-                Button(L("Lesen")) { model.readDisk() }
+                Button(L("Lesen")) { Panels.read(model) }
                     .keyboardShortcut("r")
                     .disabled(model.isBusy || model.endpoint == nil)
                 Button(L("Roh lesen und als Flux sichern …")) { Panels.rawRead(model) }
@@ -56,10 +60,15 @@ struct FluxwieselApp: App {
                 Button(L("Abbild sichern …")) { Panels.saveImage(model) }
                     .keyboardShortcut("s")
                     .disabled(model.image == nil || model.isBusy)
-                Button(L("Alle Dateien herauskopieren …")) { Panels.exportFiles(model, model.volume?.entries ?? []) }
+                Button(L("Alle Dateien exportieren …")) { Panels.exportFiles(model, model.volume?.entries ?? []) }
                     .disabled(model.volume == nil || model.isBusy)
                 Button(L("Flux sichern …")) { Panels.saveFlux(model) }
                     .disabled(!model.hasFlux || model.isBusy)
+                Divider()
+                Button(L("Dateien hinzufügen …")) { Panels.addFiles(model, to: nil) }
+                    .disabled(model.editableVolume == nil)
+                Button(L("Letzte Änderung widerrufen")) { model.undoEdit() }
+                    .disabled(!model.isModified || model.isBusy)
                 Divider()
                 Button(L("Umdrehungszeit messen")) { model.measureSpeed() }
                     .disabled(model.isBusy || !model.isDeviceSelected)
@@ -115,6 +124,7 @@ enum Panels {
     }
 
     static func rawRead(_ model: AppModel) {
+        guard mayDiscardChanges(model) else { return }
         if let url = save(L("Diskette roh als Flux sichern (.scp oder .flux)"), name: "disk.scp") {
             model.rawRead(to: url)
         }
@@ -123,31 +133,81 @@ enum Panels {
     /// Asks for a sector image or a flux file and shows it, without writing
     /// anything.
     static func openImage(_ model: AppModel) {
+        guard mayDiscardChanges(model) else { return }
         if let url = open(L("Abbild oder Flux-Datei öffnen"), types: [.data]) { model.openImage(url) }
     }
 
-    /// Writes the opened sector image to the selected drive, or asks for one
-    /// if none is open. If a flux file is selected instead of a drive, asks
-    /// where to put the flux.
+    /// Asks before something replaces an image whose changes are unsaved.
+    static func mayDiscardChanges(_ model: AppModel) -> Bool {
+        guard model.isModified else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("Änderungen an \(model.openedImage?.lastPathComponent ?? L("Abbild")) verwerfen?")
+        alert.informativeText = L("Die Änderungen an den Dateien sind noch nicht als Abbild gesichert.")
+        alert.addButton(withTitle: L("Verwerfen"))
+        alert.addButton(withTitle: L("Abbrechen"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    static func read(_ model: AppModel) {
+        if mayDiscardChanges(model) { model.readDisk() }
+    }
+
+    /// Asks for files and folders to copy into the volume.
+    static func addFiles(_ model: AppModel, to directory: FileEntry?) {
+        let panel = NSOpenPanel()
+        panel.title = L("Dateien und Ordner hinzufügen")
+        panel.prompt = L("Hinzufügen")
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK { model.addFiles(panel.urls, to: directory) }
+    }
+
+    /// Writes a sector image to the selected drive: the one on show if it
+    /// was opened from a file or changed, else one asked for. If a flux file
+    /// is selected instead of a drive, asks where to put the flux.
     static func writeDisk(_ model: AppModel) {
-        guard let imageURL = model.openedImage ?? open(L("Sektorabbild zum Schreiben wählen"), types: [.data]),
-            let format = model.selectFormat(forImage: imageURL)
-        else { return }
+        let source: ImageSource
+        let format: DiskFormat
+        if model.isModified, let image = model.image {
+            // The file on disk no longer says what is on show.
+            source = .memory(image, name: model.imageName)
+            format = model.shownFormat
+            model.formatID = format.id
+        } else {
+            guard let imageURL = model.openedImage ?? open(L("Sektorabbild zum Schreiben wählen"), types: [.data]),
+                let guess = model.selectFormat(forImage: imageURL)
+            else { return }
+            guard imageURL == model.openedImage || mayDiscardChanges(model) else { return }
+            source = .file(imageURL)
+            format = guess
+        }
         if case .device(let info) = model.endpoint {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = L("Diskette in \(info.displayName) überschreiben?")
             alert.informativeText =
-                L("Alle Daten auf der eingelegten Diskette werden durch \(imageURL.lastPathComponent) ersetzt. Format: \(format.name).")
+                L("Alle Daten auf der eingelegten Diskette werden durch \(source.name) ersetzt. Format: \(format.name).")
             if let warning = model.format.writeWarning(drive: model.drive.density) {
                 alert.informativeText += L("\n\nAchtung: \(warning)")
             }
             alert.addButton(withTitle: L("Schreiben"))
             alert.addButton(withTitle: L("Abbrechen"))
             guard alert.runModal() == .alertFirstButtonReturn else { return }
-            model.writeDisk(imageURL: imageURL, to: .device(info))
+            model.writeDisk(source, to: .device(info))
         } else if let fluxURL = save(L("Flux-Datei als Ziel (.scp oder .flux)"), name: "disk.scp") {
-            model.writeDisk(imageURL: imageURL, to: .file(fluxURL))
+            model.writeDisk(source, to: .file(fluxURL))
         }
+    }
+}
+
+/// Asks before quitting with unsaved changes to an image.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static weak var model: AppModel?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model = Self.model else { return .terminateNow }
+        return Panels.mayDiscardChanges(model) ? .terminateNow : .terminateCancel
     }
 }

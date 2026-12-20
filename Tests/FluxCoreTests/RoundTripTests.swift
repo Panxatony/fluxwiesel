@@ -742,6 +742,8 @@ private func makeFATDisk(file: [UInt8], nested: [UInt8]) -> [UInt8] {
     table += entry("COMMAND COM", attributes: 0x20, cluster: fileCluster, size: file.count)
     table += entry("DOKU       ", attributes: 0x10, cluster: subCluster, size: 0)
     bytes.replaceSubrange(root..<(root + table.count), with: table)
+    // The second copy of the FAT.
+    bytes.replaceSubrange((fat + 3 * 512)..<root, with: bytes[fat..<(fat + 3 * 512)])
     return bytes
 }
 
@@ -763,6 +765,120 @@ private func makeFATDisk(file: [UInt8], nested: [UInt8]) -> [UInt8] {
     defer { try? FileManager.default.removeItem(at: folder) }
     #expect(try Filesystems.export(volume.entries, of: volume, to: folder) == 2)
     #expect([UInt8](try Data(contentsOf: folder.appendingPathComponent("DOKU/Liesmich.txt"))) == nested)
+}
+
+// MARK: - Changing a FAT12 volume
+
+private func editableFATDisk() throws -> any EditableVolume {
+    let bytes = makeFATDisk(file: pseudoRandomBytes(5000, seed: 8), nested: Array("Bitte lesen.\r\n".utf8))
+    return try #require(Filesystems.open(bytes) as? any EditableVolume)
+}
+
+/// Both copies of the FAT of the test disk must stay alike.
+private func fatCopiesAgree(_ volume: any EditableVolume) -> Bool {
+    Array(volume.bytes[512..<(512 * 4)]) == Array(volume.bytes[(512 * 4)..<(512 * 7)])
+}
+
+@Test func fatFilesAndDirectoriesAreAddedAndDeleted() throws {
+    let original = try editableFATDisk()
+    let before = original.allFiles.map(\.path)
+    let room = original.freeBytes
+    let date = try #require(
+        Calendar(identifier: .gregorian).date(
+            from: DateComponents(year: 2026, month: 12, day: 20, hour: 21, minute: 30, second: 14)))
+    let big = pseudoRandomBytes(3000, seed: 21)  // three clusters
+    let small = Array("hallo".utf8)
+
+    var volume = try original.addingFile(named: "spiel.prg", data: big, modified: date, in: nil)
+    let docs = try #require(volume.entries.first { $0.name == "DOKU" })
+    volume = try volume.addingFile(named: "NOTIZ.TXT", data: small, modified: date, in: docs)
+    volume = try volume.addingFile(named: "LEER", data: [], modified: date, in: nil)
+    volume = try volume.addingDirectory(named: "Neu", modified: date, in: nil)
+    let fresh = try #require(volume.entries.first { $0.name == "NEU" })
+    volume = try volume.addingFile(named: "A.B", data: small, modified: date, in: fresh)
+
+    #expect(
+        volume.allFiles.map(\.path) == ["COMMAND.COM", "DOKU/Liesmich.txt", "DOKU/NOTIZ.TXT", "LEER", "NEU/A.B", "SPIEL.PRG"])
+    let files = Dictionary(uniqueKeysWithValues: volume.allFiles.map { ($0.path, $0) })
+    #expect(try volume.contents(of: try #require(files["SPIEL.PRG"])) == big)
+    #expect(try volume.contents(of: try #require(files["DOKU/NOTIZ.TXT"])) == small)
+    #expect(try volume.contents(of: try #require(files["LEER"])).isEmpty)
+    #expect(try volume.contents(of: try #require(files["NEU/A.B"])) == small)
+    // What was there before is untouched, and so is the volume we started from.
+    #expect(try volume.contents(of: try #require(files["COMMAND.COM"])) == pseudoRandomBytes(5000, seed: 8))
+    #expect(original.allFiles.map(\.path) == before)
+    // DOS keeps seconds in steps of two.
+    #expect(files["SPIEL.PRG"]?.modified == date)
+    #expect(volume.name == "SPIELE")
+    #expect(volume.warnings.isEmpty)
+    // 3000 bytes, two files of 5 bytes and the new directory, in clusters of 1024.
+    #expect(volume.freeBytes == room - 6 * 1024)
+    #expect(fatCopiesAgree(volume))
+
+    // Deleting a directory takes its contents along and gives the room back.
+    volume = try volume.deleting(try #require(volume.entries.first { $0.name == "NEU" }))
+    volume = try volume.deleting(try #require(volume.allFiles.first { $0.path == "SPIEL.PRG" }))
+    volume = try volume.deleting(try #require(volume.allFiles.first { $0.path == "DOKU/NOTIZ.TXT" }))
+    volume = try volume.deleting(try #require(volume.allFiles.first { $0.path == "LEER" }))
+    #expect(volume.allFiles.map(\.path) == before)
+    #expect(volume.freeBytes == room)
+    #expect(fatCopiesAgree(volume))
+
+    // A file with a long name goes together with the entries holding the name.
+    volume = try volume.deleting(try #require(volume.allFiles.first { $0.path == "DOKU/Liesmich.txt" }))
+    volume = try volume.deleting(try #require(volume.entries.first { $0.name == "DOKU" }))
+    #expect(volume.allFiles.map(\.path) == ["COMMAND.COM"])
+    #expect(volume.freeBytes == room + 2 * 1024)
+}
+
+@Test func entriesAreFoundByPath() throws {
+    let volume = try editableFATDisk()
+    #expect(volume.entry(at: "DOKU")?.isDirectory == true)
+    #expect(volume.entry(at: "doku/liesmich.TXT")?.path == "DOKU/Liesmich.txt")
+    #expect(volume.entry(at: "DOKU/FEHLT.TXT") == nil)
+    #expect(volume.entry(at: "COMMAND.COM/DOKU") == nil)
+    #expect(volume.entry(at: "") == nil)
+}
+
+@Test func fatChangesThatCannotBeMadeAreRefused() throws {
+    let volume = try editableFATDisk()
+    let date = Date(timeIntervalSince1970: 1_000_000_000)
+    for name in ["", "ZULANGERNAME.TXT", "A.TEXT", "A.B.C", "MIT LEER.TXT", "GRÖSSE.TXT", ".", "..", ".TXT"] {
+        #expect(throws: FluxError.self, "\(name)") { try volume.addingFile(named: name, data: [], modified: date, in: nil) }
+    }
+    // Names are compared as DOS does, without regard to case.
+    #expect(throws: FluxError.self) { try volume.addingFile(named: "command.com", data: [], modified: date, in: nil) }
+    #expect(throws: FluxError.self) { try volume.addingDirectory(named: "DOKU", modified: date, in: nil) }
+    let docs = try #require(volume.entries.first { $0.name == "DOKU" })
+    #expect(throws: FluxError.self) { try volume.addingFile(named: "LIESMICH.TXT", data: [], modified: date, in: docs) }
+    // More than fits, by one byte.
+    let tooMuch = [UInt8](repeating: 1, count: volume.freeBytes + 1)
+    #expect(throws: FluxError.self) { try volume.addingFile(named: "VOLL", data: tooMuch, modified: date, in: nil) }
+    let full = try volume.addingFile(named: "VOLL", data: Array(tooMuch.dropLast()), modified: date, in: nil)
+    #expect(full.freeBytes == 0)
+    #expect(throws: FluxError.self) { try full.addingDirectory(named: "NEU", modified: date, in: nil) }
+}
+
+@Test func fatDirectoriesFillUpAndGrow() throws {
+    var volume = try editableFATDisk()
+    let date = Date(timeIntervalSince1970: 1_000_000_000)
+    // A subdirectory starts with one cluster of 32 entries and takes another.
+    for index in 0..<40 {
+        let docs = try #require(volume.entries.first { $0.name == "DOKU" })
+        volume = try volume.addingFile(named: "D\(index).TXT", data: [UInt8(index)], modified: date, in: docs)
+    }
+    let docs = try #require(volume.entries.first { $0.name == "DOKU" })
+    #expect(docs.children?.count == 41)
+    #expect(try volume.contents(of: try #require(docs.children?.first { $0.name == "D39.TXT" })) == [39])
+
+    // The root has 112 entries and no way to get more; three are in use
+    // and one is free again after a deletion.
+    for index in 0..<109 {
+        volume = try volume.addingFile(named: "R\(index)", data: [], modified: date, in: nil)
+    }
+    #expect(volume.entries.count == 111)
+    #expect(throws: FluxError.self) { try volume.addingFile(named: "ZUVIEL", data: [], modified: date, in: nil) }
+    #expect(volume.name == "SPIELE")
 }
 
 @Test func unknownAndHostileDisksAreHandled() {

@@ -12,6 +12,11 @@ public enum ImageFiles {
         } catch {
             throw FluxError(L("Abbild '\(url.lastPathComponent)' kann nicht gelesen werden: \(error.localizedDescription)"))
         }
+        return image(from: data, layout: layout)
+    }
+
+    /// The sectors of a raw image, as far as the bytes go.
+    public static func image(from data: [UInt8], layout: DiskLayout) -> DiskImage {
         var image = DiskImage()
         var offset = 0
         outer: for location in layout.logicalLocations {

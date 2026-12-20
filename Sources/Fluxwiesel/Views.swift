@@ -16,7 +16,6 @@ struct ContentView: View {
                 // The map is an overview, so it stays a strip; what is on
                 // the disk gets the room.
                 DiskMapView()
-                    .frame(height: 150)
                 Divider()
                 VStack(spacing: 0) {
                     Picker(L("Ansicht"), selection: $model.showsFiles) {
@@ -39,7 +38,7 @@ struct ContentView: View {
         .toolbar {
             // Reading: the things done most.
             ToolbarItemGroup {
-                Button(L("Lesen"), systemImage: "arrow.down.circle.fill") { model.readDisk() }
+                Button(L("Lesen"), systemImage: "arrow.down.circle.fill") { Panels.read(model) }
                     .disabled(model.isBusy || model.endpoint == nil)
                     .help(L("Diskette oder Flux-Datei lesen und dekodieren (⌘R)"))
                     .labelStyle(.titleAndIcon)
@@ -238,60 +237,22 @@ extension SectorStatus {
     }
 }
 
-/// One column per cylinder, one row per sector, a band per side.
+/// The sectors of the disk, coloured by how they read: either as a strip
+/// (one column per cylinder, one row per sector, a band per side) or as the
+/// two sides of the disk, cylinder 0 outermost as on the real thing.
 struct DiskMapView: View {
     @Environment(AppModel.self) private var model
+    @AppStorage("roundDiskMap") private var isRound = false
 
     private let labelWidth = 34.0
     private let bandGap = 10.0
+    /// Part of the radius taken by the hub, where a disk has no tracks.
+    private let hub = 0.3
 
     var body: some View {
         let layout = model.shownFormat.layout
         VStack(alignment: .leading, spacing: 6) {
-            GeometryReader { geometry in
-                let rows = layout.sectorIDs.count
-                let cellWidth = max((geometry.size.width - labelWidth) / Double(layout.tracks), 1)
-                let bandHeight = (geometry.size.height - bandGap * Double(layout.sides - 1)) / Double(layout.sides)
-                let cellHeight = max(bandHeight / Double(max(rows, 1)), 1)
-
-                Canvas { context, _ in
-                    for head in 0..<layout.sides {
-                        let top = Double(head) * (bandHeight + bandGap)
-                        context.draw(
-                            Text("S\(head)").font(.caption).foregroundStyle(.secondary),
-                            at: CGPoint(x: labelWidth / 2, y: top + bandHeight / 2))
-                        for cylinder in 0..<layout.tracks {
-                            let location = CylinderHead(cylinder, head)
-                            let report = model.tracks[location]
-                            let x = labelWidth + Double(cylinder) * cellWidth
-                            for row in 0..<rows {
-                                let rect = CGRect(
-                                    x: x, y: top + Double(row) * cellHeight, width: cellWidth, height: cellHeight
-                                ).insetBy(dx: 0.5, dy: 0.5)
-                                let color: Color =
-                                    if let report { report.sectors[row].status.color } else {
-                                        .gray.opacity(0.18)
-                                    }
-                                context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(color))
-                            }
-                            if model.selection == location {
-                                let frame = CGRect(x: x, y: top, width: cellWidth, height: bandHeight)
-                                context.stroke(Path(frame), with: .color(.primary), lineWidth: 2)
-                            }
-                        }
-                    }
-                }
-                .contentShape(Rectangle())
-                .gesture(
-                    SpatialTapGesture().onEnded { tap in
-                        let cylinder = Int((tap.location.x - labelWidth) / cellWidth)
-                        let head = Int(tap.location.y / (bandHeight + bandGap))
-                        guard (0..<layout.tracks).contains(cylinder), (0..<layout.sides).contains(head) else { return }
-                        model.selection = CylinderHead(cylinder, head)
-                        let row = Int((tap.location.y - Double(head) * (bandHeight + bandGap)) / cellHeight)
-                        model.selectedSector = (0..<rows).contains(row) ? layout.sectorIDs[row] : nil
-                    })
-            }
+            if isRound { discs(layout) } else { strip(layout) }
             HStack(spacing: 14) {
                 ForEach([SectorStatus.ok, .badChecksum, .dataMissing, .conflict, .missing], id: \.self) { status in
                     Label {
@@ -301,12 +262,122 @@ struct DiskMapView: View {
                     }
                 }
                 Spacer()
-                Text(L("Zylinder 0 – \(layout.tracks - 1) →"))
+                Text(isRound ? L("Zylinder 0 außen, \(layout.tracks - 1) innen") : L("Zylinder 0 – \(layout.tracks - 1) →"))
+                Picker(L("Darstellung"), selection: $isRound) {
+                    Image(systemName: "rectangle.split.3x1").tag(false)
+                    Image(systemName: "circle.circle").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .controlSize(.small)
+                .help(L("Spurkarte als Streifen oder als Diskette zeigen"))
             }
             .font(.caption)
             .foregroundStyle(.secondary)
         }
         .padding(12)
+        .frame(height: isRound ? 300 : 150)
+    }
+
+    private func color(_ location: CylinderHead, row: Int) -> Color {
+        if let report = model.tracks[location] { report.sectors[row].status.color } else { .gray.opacity(0.18) }
+    }
+
+    private func strip(_ layout: DiskLayout) -> some View {
+        GeometryReader { geometry in
+            let rows = layout.sectorIDs.count
+            let cellWidth = max((geometry.size.width - labelWidth) / Double(layout.tracks), 1)
+            let bandHeight = (geometry.size.height - bandGap * Double(layout.sides - 1)) / Double(layout.sides)
+            let cellHeight = max(bandHeight / Double(max(rows, 1)), 1)
+
+            Canvas { context, _ in
+                for head in 0..<layout.sides {
+                    let top = Double(head) * (bandHeight + bandGap)
+                    context.draw(
+                        Text("S\(head)").font(.caption).foregroundStyle(.secondary),
+                        at: CGPoint(x: labelWidth / 2, y: top + bandHeight / 2))
+                    for cylinder in 0..<layout.tracks {
+                        let location = CylinderHead(cylinder, head)
+                        let x = labelWidth + Double(cylinder) * cellWidth
+                        for row in 0..<rows {
+                            let rect = CGRect(
+                                x: x, y: top + Double(row) * cellHeight, width: cellWidth, height: cellHeight
+                            ).insetBy(dx: 0.5, dy: 0.5)
+                            context.fill(
+                                Path(roundedRect: rect, cornerRadius: 1.5), with: .color(color(location, row: row)))
+                        }
+                        if model.selection == location {
+                            let frame = CGRect(x: x, y: top, width: cellWidth, height: bandHeight)
+                            context.stroke(Path(frame), with: .color(.primary), lineWidth: 2)
+                        }
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                SpatialTapGesture().onEnded { tap in
+                    let cylinder = Int((tap.location.x - labelWidth) / cellWidth)
+                    let head = Int(tap.location.y / (bandHeight + bandGap))
+                    guard (0..<layout.tracks).contains(cylinder), (0..<layout.sides).contains(head) else { return }
+                    model.selection = CylinderHead(cylinder, head)
+                    let row = Int((tap.location.y - Double(head) * (bandHeight + bandGap)) / cellHeight)
+                    model.selectedSector = (0..<rows).contains(row) ? layout.sectorIDs[row] : nil
+                })
+        }
+    }
+
+    /// One disc per side, next to each other. Sectors run clockwise from the
+    /// top; where they really lie relative to the index is not shown.
+    private func discs(_ layout: DiskLayout) -> some View {
+        GeometryReader { geometry in
+            let rows = max(layout.sectorIDs.count, 1)
+            let slot = geometry.size.width / Double(layout.sides)
+            let radius = max(min(slot - 24, geometry.size.height) / 2, 10)
+            let ring = radius * (1 - hub) / Double(layout.tracks)
+            let sweep = 360.0 / Double(rows)
+            let center = { (head: Int) in CGPoint(x: slot * (Double(head) + 0.5), y: geometry.size.height / 2) }
+
+            Canvas { context, _ in
+                for head in 0..<layout.sides {
+                    let middle = center(head)
+                    for cylinder in 0..<layout.tracks {
+                        let location = CylinderHead(cylinder, head)
+                        let r = radius - (Double(cylinder) + 0.5) * ring
+                        for row in 0..<rows {
+                            var arc = Path()
+                            arc.addArc(
+                                center: middle, radius: r,
+                                startAngle: .degrees(Double(row) * sweep - 90 + 0.6),
+                                endAngle: .degrees(Double(row + 1) * sweep - 90 - 0.6), clockwise: false)
+                            context.stroke(arc, with: .color(color(location, row: row)), lineWidth: max(ring - 0.6, 0.5))
+                        }
+                        if model.selection == location {
+                            for edge in [r - ring / 2, r + ring / 2] {
+                                let box = CGRect(x: middle.x - edge, y: middle.y - edge, width: 2 * edge, height: 2 * edge)
+                                context.stroke(Path(ellipseIn: box), with: .color(.primary), lineWidth: 1.5)
+                            }
+                        }
+                    }
+                    context.draw(Text("S\(head)").font(.caption).foregroundStyle(.secondary), at: middle)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                SpatialTapGesture().onEnded { tap in
+                    let head = Int(tap.location.x / slot)
+                    guard (0..<layout.sides).contains(head) else { return }
+                    let middle = center(head)
+                    let dx = tap.location.x - middle.x
+                    let dy = tap.location.y - middle.y
+                    let cylinder = Int((radius - (dx * dx + dy * dy).squareRoot()) / ring)
+                    guard (0..<layout.tracks).contains(cylinder), dx * dx + dy * dy <= radius * radius else { return }
+                    model.selection = CylinderHead(cylinder, head)
+                    // Same sense as the arcs: clockwise on screen, from the top.
+                    let angle = (atan2(dy, dx) * 180 / .pi + 90 + 360).truncatingRemainder(dividingBy: 360)
+                    model.selectedSector = layout.sectorIDs[min(Int(angle / sweep), rows - 1)]
+                })
+        }
     }
 }
 
@@ -517,10 +588,13 @@ struct LogView: View {
 
 // MARK: - Files
 
-/// The directory tree of the disk, with export.
+/// The directory tree of the disk, with export and, where the filesystem
+/// can be written, adding and deleting.
 struct FilesView: View {
     @Environment(AppModel.self) private var model
     @State private var selection: Set<String> = []
+    @State private var asksForFolderName = false
+    @State private var folderName = ""
 
     private static let dates: DateFormatter = {
         let formatter = DateFormatter()
@@ -531,18 +605,39 @@ struct FilesView: View {
 
     var body: some View {
         if let volume = model.volume {
+            let editable = model.editableVolume
+            let target = targetDirectory(in: volume)
+            let obstacle = model.editingObstacle
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     VStack(alignment: .leading) {
                         Text(volume.name.isEmpty ? L("Ohne Namen") : volume.name).font(.headline)
-                        Text(L("\(volume.kind) · \(volume.allFiles.count) Dateien"))
+                        Text(caption(volume, editable))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(L("Auswahl sichern …")) { Panels.exportFiles(model, selected(in: volume.entries)) }
+                    ControlGroup {
+                        Button(L("Dateien hinzufügen"), systemImage: "plus") { Panels.addFiles(model, to: target) }
+                            .help(obstacle ?? L("Dateien und Ordner vom Mac nach \(target?.path ?? L("Hauptverzeichnis")) kopieren"))
+                        Button(L("Neuer Ordner"), systemImage: "folder.badge.plus") {
+                            folderName = ""
+                            asksForFolderName = true
+                        }
+                        .help(obstacle ?? L("Ordner in \(target?.path ?? L("Hauptverzeichnis")) anlegen"))
+                        Button(L("Löschen"), systemImage: "trash") { deleteSelection(in: volume) }
+                            .disabled(selection.isEmpty)
+                            .help(obstacle ?? L("Auswahl vom Datenträger löschen (⌫)"))
+                    }
+                    .disabled(editable == nil)
+                    .fixedSize()
+                    Button(L("Widerrufen"), systemImage: "arrow.uturn.backward") { model.undoEdit() }
+                        .labelStyle(.iconOnly)
+                        .disabled(!model.isModified || model.isBusy)
+                        .help(L("Letzte Änderung an den Dateien widerrufen"))
+                    Button(L("Auswahl exportieren …")) { Panels.exportFiles(model, selected(in: volume.entries)) }
                         .disabled(selection.isEmpty)
-                    Button(L("Alle sichern …")) { Panels.exportFiles(model, volume.entries) }
+                    Button(L("Alle exportieren …")) { Panels.exportFiles(model, volume.entries) }
                         .disabled(volume.entries.isEmpty)
                 }
                 List(volume.entries, children: \.children, selection: $selection) { entry in
@@ -561,8 +656,21 @@ struct FilesView: View {
                     }
                 }
                 .listStyle(.inset)
+                .onDeleteCommand { if editable != nil { deleteSelection(in: volume) } }
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard editable != nil, !urls.isEmpty else { return false }
+                    model.addFiles(urls, to: target)
+                    return true
+                }
             }
             .padding(12)
+            .alert(L("Neuer Ordner"), isPresented: $asksForFolderName) {
+                TextField(L("Name"), text: $folderName)
+                Button(L("Anlegen")) { model.addDirectory(named: folderName, to: target) }
+                Button(L("Abbrechen"), role: .cancel) {}
+            } message: {
+                Text(L("Der Ordner entsteht in \(target?.path ?? L("Hauptverzeichnis"))."))
+            }
         } else {
             ContentUnavailableView(
                 L("Kein Dateisystem"),
@@ -572,6 +680,26 @@ struct FilesView: View {
                         ? L("Nach dem Lesen einer Diskette erscheinen hier ihre Dateien.")
                         : L("Auf dieser Diskette wurde kein AmigaDOS- oder FAT12-Dateisystem gefunden.")))
         }
+    }
+
+    private func caption(_ volume: any DiskVolume, _ editable: (any EditableVolume)?) -> String {
+        var text = L("\(volume.kind) · \(volume.allFiles.count) Dateien")
+        if let editable { text += L(" · \(editable.freeBytes / 1024) kB frei") }
+        if model.isModified { text += L(" · geändert, nicht gesichert") }
+        return text
+    }
+
+    /// Where new files go: the one directory selected, else the root.
+    private func targetDirectory(in volume: any DiskVolume) -> FileEntry? {
+        guard selection.count == 1, let path = selection.first, let entry = volume.entry(at: path),
+            entry.isDirectory
+        else { return nil }
+        return entry
+    }
+
+    private func deleteSelection(in volume: any DiskVolume) {
+        model.deleteFiles(selected(in: volume.entries))
+        selection = []
     }
 
     /// The selected entries, without those already covered by a selected

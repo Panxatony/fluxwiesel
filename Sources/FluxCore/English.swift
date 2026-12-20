@@ -256,8 +256,8 @@ extension L10n {
             "Stop",
         "Abbild sichern …":
             "Save Image …",
-        "Alle Dateien herauskopieren …":
-            "Copy Out All Files …",
+        "Alle Dateien exportieren …":
+            "Export All Files …",
         "Flux sichern …":
             "Save Flux …",
         "Umdrehungszeit messen":
@@ -410,10 +410,10 @@ extension L10n {
             "No name",
         "%@ · %@ Dateien":
             "%@ · %@ files",
-        "Auswahl sichern …":
-            "Save Selection …",
-        "Alle sichern …":
-            "Save All …",
+        "Auswahl exportieren …":
+            "Export Selection …",
+        "Alle exportieren …":
+            "Export All …",
         "Kein Dateisystem":
             "No filesystem",
         "Nach dem Lesen einer Diskette erscheinen hier ihre Dateien.":
@@ -510,5 +510,87 @@ extension L10n {
             "Log",
         "Protokoll ein- oder ausklappen":
             "Show or hide the log",
+        "Zylinder 0 außen, %@ innen":
+            "Cylinder 0 outside, %@ inside",
+        "Darstellung":
+            "View",
+        "Spurkarte als Streifen oder als Diskette zeigen":
+            "Show the disk map as a strip or as a disk",
+        "%@ wurde auf dem Datenträger nicht gefunden":
+            "%@ was not found on the volume",
+        "Das Dateisystem ist beschädigt und wird deshalb nicht verändert":
+            "The filesystem is damaged and is therefore left unchanged",
+        "Die Änderung hätte das Dateisystem unlesbar gemacht":
+            "The change would have made the filesystem unreadable",
+        "%@ ist kein Verzeichnis":
+            "%@ is not a directory",
+        "„%@“ passt nicht in einen DOS-Namen: höchstens 8 Zeichen, ein Punkt und 3 Zeichen Endung, ohne Leerzeichen und Umlaute":
+            "“%@” does not fit a DOS name: at most 8 characters, a dot and an extension of 3, without spaces or accented letters",
+        "„%@“ gibt es dort schon":
+            "“%@” is already there",
+        "Das Hauptverzeichnis ist voll":
+            "The root directory is full",
+        "Auf dem Datenträger ist nicht genug Platz":
+            "There is not enough room on the volume",
+        "Kein Dateisystem zum Ändern geöffnet":
+            "No filesystem open to change",
+        "Ändern geht bisher nur bei FAT12 (PC, Atari ST)":
+            "Changing works only on FAT12 so far (PC, Atari ST)",
+        "Mit fehlerhaften Sektoren wird nichts geändert":
+            "Nothing is changed while there are bad sectors",
+        "Abbild":
+            "Image",
+        "%@ (geändert)":
+            "%@ (changed)",
+        "%@ Dateien hinzugefügt. Frei: %@ kB":
+            "%@ files added. Free: %@ kB",
+        "Ordner %@ angelegt.":
+            "Folder %@ created.",
+        "Gelöscht: %@":
+            "Deleted: %@",
+        "Letzte Änderung widerrufen.":
+            "Last change undone.",
+        "Änderungen an %@ verwerfen?":
+            "Discard the changes to %@?",
+        "Die Änderungen an den Dateien sind noch nicht als Abbild gesichert.":
+            "The changes to the files have not been saved as an image yet.",
+        "Verwerfen":
+            "Discard",
+        "Dateien und Ordner hinzufügen":
+            "Add files and folders",
+        "Hinzufügen":
+            "Add",
+        "Dateien hinzufügen …":
+            "Add Files …",
+        "Letzte Änderung widerrufen":
+            "Undo Last Change",
+        "Dateien hinzufügen":
+            "Add Files",
+        "Dateien und Ordner vom Mac nach %@ kopieren":
+            "Copy files and folders from the Mac to %@",
+        "Hauptverzeichnis":
+            "root directory",
+        "Neuer Ordner":
+            "New Folder",
+        "Ordner in %@ anlegen":
+            "Create a folder in %@",
+        "Löschen":
+            "Delete",
+        "Auswahl vom Datenträger löschen (⌫)":
+            "Delete the selection from the volume (⌫)",
+        "Widerrufen":
+            "Undo",
+        "Letzte Änderung an den Dateien widerrufen":
+            "Undo the last change to the files",
+        "Name":
+            "Name",
+        "Anlegen":
+            "Create",
+        "Der Ordner entsteht in %@.":
+            "The folder is created in %@.",
+        " · %@ kB frei":
+            " · %@ kB free",
+        " · geändert, nicht gesichert":
+            " · changed, not saved",
     ]
 }

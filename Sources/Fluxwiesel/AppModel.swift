@@ -24,6 +24,19 @@ struct LogEntry: Identifiable {
     var text: String
 }
 
+/// What "write" puts on a disk: a file, or the image on show after changes.
+enum ImageSource: Sendable {
+    case file(URL)
+    case memory(DiskImage, name: String)
+
+    var name: String {
+        switch self {
+        case .file(let url): url.lastPathComponent
+        case .memory(_, let name): name
+        }
+    }
+}
+
 private enum Outcome: Sendable {
     case read(ReadResult)
     case done(String)
@@ -67,6 +80,10 @@ final class AppModel {
     /// The image file on show, if the disk shown was opened from a file
     /// rather than read. "Write" then writes this file.
     var openedImage: URL?
+    /// Images before each change to the files, newest last, for undo. Empty
+    /// means the image on show is as it was opened, read or last saved.
+    private(set) var undoStates: [[UInt8]] = []
+    var isModified: Bool { !undoStates.isEmpty }
     var showsFiles = false
     var shownFormat = DiskFormat.all[0]
     var selection: CylinderHead?
@@ -221,6 +238,7 @@ final class AppModel {
         volume = nil
         lastRead = nil
         openedImage = nil
+        undoStates = []
         selection = nil
         selectedSector = nil
         shownFormat = format
@@ -336,23 +354,32 @@ final class AppModel {
 
     /// Encodes a sector image and writes it to the selected drive, or to a
     /// flux file.
-    func writeDisk(imageURL: URL, to destination: Endpoint) {
+    func writeDisk(_ source: ImageSource, to destination: Endpoint) {
         let format = format
         let drive = drive
         let verify = verifyAfterWrite
         var settings = DecoderSettings()
         settings.retries = retries
-        if imageURL == openedImage, format.id == shownFormat.id {
-            // The opened image stays on show, for another copy or a look at
-            // its files; only the map makes room for what the write reports.
+        let staysOnShow =
+            switch source {
+            case .file(let url): url == openedImage && format.id == shownFormat.id
+            case .memory: true
+            }
+        if staysOnShow {
+            // The image stays on show, for another copy or a look at its
+            // files; only the map makes room for what the write reports.
             tracks = [:]
             flux = [:]
         } else {
             reset(for: format)
         }
 
-        run(L("Schreibe \(imageURL.lastPathComponent) als \(format.name) nach \(destination.label) …")) { [settings] monitor in
-            let image = try ImageFiles.read(imageURL, layout: format.layout)
+        run(L("Schreibe \(source.name) als \(format.name) nach \(destination.label) …")) { [settings] monitor in
+            let image =
+                switch source {
+                case .file(let url): try ImageFiles.read(url, layout: format.layout)
+                case .memory(let image, _): image
+                }
             switch destination {
             case .file(let url):
                 let sink = try FluxFiles.openSink(
@@ -440,10 +467,119 @@ final class AppModel {
         }
     }
 
+    // MARK: Changing the files
+
+    /// The volume on show, if its files can be changed: the filesystem must
+    /// be one we can write, and no sector may be in doubt.
+    var editableVolume: (any EditableVolume)? {
+        guard !isBusy, image != nil, !tracks.isEmpty, badSectors == 0 else { return nil }
+        return volume as? any EditableVolume
+    }
+
+    /// Why the files cannot be changed, for a tooltip; nil if they can.
+    var editingObstacle: String? {
+        if volume == nil { return L("Kein Dateisystem zum Ändern geöffnet") }
+        if !(volume is any EditableVolume) { return L("Ändern geht bisher nur bei FAT12 (PC, Atari ST)") }
+        if badSectors > 0 { return L("Mit fehlerhaften Sektoren wird nichts geändert") }
+        return nil
+    }
+
+    /// The name the image on show goes by when it is written.
+    var imageName: String {
+        let name = openedImage?.lastPathComponent ?? L("Abbild")
+        return isModified ? L("\(name) (geändert)") : name
+    }
+
+    private func show(_ volume: any EditableVolume) {
+        let layout = shownFormat.layout
+        let image = ImageFiles.image(from: volume.bytes, layout: layout)
+        self.volume = volume
+        self.image = image
+        tracks = [:]
+        for report in ImageFiles.reports(of: image, layout: layout) { tracks[report.location] = report }
+        // The flux that was read no longer says what the image says.
+        flux = [:]
+        lastRead = nil
+    }
+
+    /// Applies a change to the files. All of it or none: if any step fails,
+    /// the volume stays as it was.
+    private func edit(_ change: (any EditableVolume) throws -> any EditableVolume) -> Bool {
+        guard let current = editableVolume else { return false }
+        do {
+            let changed = try change(current)
+            undoStates.append(current.bytes)
+            show(changed)
+            return true
+        } catch {
+            fail(error.localizedDescription)
+            return false
+        }
+    }
+
+    /// Copies files and folders from the Mac into a directory of the volume;
+    /// nil is its root.
+    func addFiles(_ urls: [URL], to directory: FileEntry?) {
+        var count = 0
+        func add(_ url: URL, to path: String?, in volume: any EditableVolume) throws -> any EditableVolume {
+            let target = try path.map { path in
+                guard let entry = volume.entry(at: path) else {
+                    throw FluxError(L("\(path) wurde auf dem Datenträger nicht gefunden"))
+                }
+                return entry
+            }
+            let values = try url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+            let modified = values.contentModificationDate ?? Date()
+            let name = url.lastPathComponent
+            guard values.isDirectory == true else {
+                count += 1
+                return try volume.addingFile(
+                    named: name, data: [UInt8](try Data(contentsOf: url)), modified: modified, in: target)
+            }
+            var volume = try volume.addingDirectory(named: name, modified: modified, in: target)
+            let inside = (path.map { $0 + "/" } ?? "") + name
+            let children = try FileManager.default.contentsOfDirectory(
+                at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                volume = try add(child, to: inside, in: volume)
+            }
+            return volume
+        }
+        let done = edit { volume in
+            try urls.reduce(volume) { try add($1, to: directory?.path, in: $0) }
+        }
+        if done { info(L("\(count) Dateien hinzugefügt. Frei: \((editableVolume?.freeBytes ?? 0) / 1024) kB")) }
+    }
+
+    func addDirectory(named name: String, to directory: FileEntry?) {
+        if edit({ try $0.addingDirectory(named: name, modified: Date(), in: directory) }) {
+            info(L("Ordner \(name.uppercased()) angelegt."))
+        }
+    }
+
+    func deleteFiles(_ entries: [FileEntry]) {
+        guard !entries.isEmpty else { return }
+        if edit({ volume in try entries.reduce(volume) { try $0.deleting($1) } }) {
+            info(L("Gelöscht: \(entries.map(\.path).joined(separator: ", "))"))
+        }
+    }
+
+    /// Takes back the last change to the files.
+    func undoEdit() {
+        guard !isBusy, let bytes = undoStates.popLast(),
+            let volume = Filesystems.open(bytes) as? any EditableVolume
+        else { return }
+        show(volume)
+        info(L("Letzte Änderung widerrufen."))
+    }
+
     func saveImage(to url: URL) {
         guard let image else { return }
         do {
             try ImageFiles.write(image, layout: shownFormat.layout, to: url)
+            // What is on show now is this file, changes included.
+            openedImage = url
+            undoStates = []
             info(L("Abbild gesichert: \(url.lastPathComponent) (\(shownFormat.layout.totalBytes / 1024) kB)"))
         } catch {
             fail(error.localizedDescription)
