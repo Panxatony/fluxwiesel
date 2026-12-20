@@ -12,25 +12,26 @@ struct ContentView: View {
             SettingsSidebar()
                 .navigationSplitViewColumnWidth(min: 260, ideal: 290, max: 360)
         } detail: {
-            VSplitView {
+            VStack(spacing: 0) {
+                // The map is an overview, so it stays a strip; what is on
+                // the disk gets the room.
                 DiskMapView()
-                    .frame(minHeight: 220)
-                HSplitView {
-                    VStack(spacing: 0) {
-                        Picker(L("Ansicht"), selection: $model.showsFiles) {
-                            Text(L("Spur")).tag(false)
-                            Text(L("Dateien")).tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .padding([.horizontal, .top], 10)
-                        if model.showsFiles { FilesView() } else { TrackDetailView() }
+                    .frame(height: 150)
+                Divider()
+                VStack(spacing: 0) {
+                    Picker(L("Ansicht"), selection: $model.showsFiles) {
+                        Text(L("Spur")).tag(false)
+                        Text(L("Dateien")).tag(true)
                     }
-                    .frame(minWidth: 380)
-                    LogView()
-                        .frame(minWidth: 260)
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .padding(.top, 10)
+                    if model.showsFiles { FilesView() } else { TrackDetailView() }
                 }
-                .frame(minHeight: 240)
+                .frame(minHeight: 220, maxHeight: .infinity)
+                Divider()
+                LogPanel()
             }
             .navigationTitle(model.openedImage?.lastPathComponent ?? model.endpoint?.label ?? L("Fluxwiesel"))
             .navigationSubtitle(model.isBusy ? model.activity : summary)
@@ -108,6 +109,7 @@ struct ContentView: View {
 
 struct SettingsSidebar: View {
     @Environment(AppModel.self) private var model
+    @AppStorage("showsAdvanced") private var showsAdvanced = false
 
     var body: some View {
         @Bindable var model = model
@@ -165,6 +167,11 @@ struct SettingsSidebar: View {
                     .help(L("Probiert alle bekannten Formate an den ersten Spuren aus und wählt das passende"))
             }
 
+            // Most of what follows concerns the drive. Without one it stays
+            // in place, greyed out, so that the sidebar doesn't jump about.
+            let hasDrive = model.isDeviceSelected
+            // A disabled toggle keeps its label and tint at full strength.
+            let dimmed = hasDrive ? 1 : 0.45
             Section(L("Laufwerk")) {
                 Picker(L("Laufwerk"), selection: $model.drive.selection) {
                     ForEach(DriveSettings.Selection.allCases) { selection in
@@ -172,29 +179,45 @@ struct SettingsSidebar: View {
                     }
                 }
                 .help(L("Wie bei gw: A/B für ein PC-Kabel mit Dreher, 0–2 für ein gerades Shugart-Kabel"))
+                .disabled(!hasDrive)
                 Picker(L("Spuren"), selection: $model.drive.density) {
                     Text(L("80 Spuren")).tag(TrackDensity.eightyTrack)
                     Text(L("40 Spuren")).tag(TrackDensity.fortyTrack)
                 }
                 Toggle(L("High Density (HD)"), isOn: $model.drive.highDensity)
-                Toggle(L("Flux in Archivqualität lesen"), isOn: $model.archiveQuality)
-                    .help(L("Liest zwei ganze Umdrehungen pro Spur, damit sich der Flux als SCP sichern lässt. Dauert etwa doppelt so lange."))
-                Toggle(L("Nach dem Schreiben verifizieren"), isOn: $model.verifyAfterWrite)
-                    .help(L("Liest jede geschriebene Spur zurück und vergleicht sie mit dem Abbild"))
-                Stepper(
-                    L("Umdrehungen: \(model.drive.revolutions, specifier: "%.2f")"),
-                    value: $model.drive.revolutions, in: 1.25...5, step: 0.25
-                )
-                .help(L("Wie viel pro Spur gelesen wird. 1,25 ist am schnellsten; mehr kann bei schlecht lesbaren Disketten helfen."))
-                Stepper(L("Wiederholungen: \(model.retries)"), value: $model.retries, in: 0...20)
-                Stepper(L("Nachlese-Durchgänge: \(model.rereadPasses)"), value: $model.rereadPasses, in: 1...20)
-                Stepper(
-                    L("Roh lesen bis Zylinder: \(model.rawLastCylinder)"), value: $model.rawLastCylinder, in: 34...83
-                )
-                .help(L("Die meisten Disketten enden bei 79 (oder 39); manche nutzen bis zu 83. Nicht jedes Laufwerk fährt so weit."))
-                Button(L("Umdrehungszeit messen")) { model.measureSpeed() }
-                    .disabled(model.isBusy || !model.isDeviceSelected)
+                    .disabled(!hasDrive)
+                    .opacity(dimmed)
             }
+
+            Group {
+                Section(L("Lesen und Schreiben")) {
+                    Toggle(L("Flux in Archivqualität lesen"), isOn: $model.archiveQuality)
+                        .help(L("Liest zwei ganze Umdrehungen pro Spur, damit sich der Flux als SCP sichern lässt. Dauert etwa doppelt so lange."))
+                    Toggle(L("Nach dem Schreiben verifizieren"), isOn: $model.verifyAfterWrite)
+                        .help(L("Liest jede geschriebene Spur zurück und vergleicht sie mit dem Abbild"))
+                }
+                .opacity(dimmed)
+
+                Section {
+                    DisclosureGroup(L("Erweitert"), isExpanded: $showsAdvanced) {
+                        Stepper(
+                            L("Umdrehungen: \(model.drive.revolutions, specifier: "%.2f")"),
+                            value: $model.drive.revolutions, in: 1.25...5, step: 0.25
+                        )
+                        .help(L("Wie viel pro Spur gelesen wird. 1,25 ist am schnellsten; mehr kann bei schlecht lesbaren Disketten helfen."))
+                        Stepper(L("Wiederholungen: \(model.retries)"), value: $model.retries, in: 0...20)
+                        Stepper(L("Nachlese-Durchgänge: \(model.rereadPasses)"), value: $model.rereadPasses, in: 1...20)
+                        Stepper(
+                            L("Roh lesen bis Zylinder: \(model.rawLastCylinder)"), value: $model.rawLastCylinder,
+                            in: 34...83
+                        )
+                        .help(L("Die meisten Disketten enden bei 79 (oder 39); manche nutzen bis zu 83. Nicht jedes Laufwerk fährt so weit."))
+                        Button(L("Umdrehungszeit messen")) { model.measureSpeed() }
+                            .disabled(model.isBusy)
+                    }
+                }
+            }
+            .disabled(!hasDrive)
         }
         .formStyle(.grouped)
         .disabled(model.isBusy)
@@ -423,6 +446,45 @@ struct SectorListView: View {
 }
 
 // MARK: - Log
+
+/// The log as a strip along the bottom: its last line, and the whole of it
+/// on demand.
+struct LogPanel: View {
+    @Environment(AppModel.self) private var model
+    @AppStorage("showsLog") private var isExpanded = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                isExpanded.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Text(L("Protokoll")).fontWeight(.medium)
+                    if !isExpanded, let last = model.log.last {
+                        Text(last.text)
+                            .foregroundStyle(last.level == .error ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer()
+                }
+                .font(.callout)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L("Protokoll ein- oder ausklappen"))
+            if isExpanded {
+                LogView()
+                    .frame(height: 190)
+            }
+        }
+    }
+}
 
 struct LogView: View {
     @Environment(AppModel.self) private var model

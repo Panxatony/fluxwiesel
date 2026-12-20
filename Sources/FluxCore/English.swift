@@ -502,5 +502,13 @@ extension L10n {
             "Write %@ to a disk or into a flux file",
         "Eine Flux-Aufnahme (.scp, .flux) statt eines Laufwerks als Quelle zum Lesen wählen":
             "Choose a flux capture (.scp, .flux) instead of a drive as the source to read from",
+        "Lesen und Schreiben":
+            "Reading and Writing",
+        "Erweitert":
+            "Advanced",
+        "Protokoll":
+            "Log",
+        "Protokoll ein- oder ausklappen":
+            "Show or hide the log",
     ]
 }
