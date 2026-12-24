@@ -720,12 +720,14 @@ struct SettingsView: View {
     var body: some View {
         @Bindable var model = model
         Form {
-            Picker(L("Sprache"), selection: $model.language) {
+            Picker(L("Sprache"), selection: $model.chosenLanguage) {
+                Text(L("Systemsprache (\(Language.system.displayName))")).tag(Language?.none)
+                Divider()
                 ForEach(Language.allCases) { language in
-                    Text(language.displayName).tag(language)
+                    Text(language.displayName).tag(Language?.some(language))
                 }
             }
-            .pickerStyle(.radioGroup)
+            .pickerStyle(.menu)
             Text(L("Gilt für Oberfläche, Meldungen und Protokoll. Was schon im Protokoll steht, bleibt in seiner Sprache."))
                 .font(.caption)
                 .foregroundStyle(.secondary)

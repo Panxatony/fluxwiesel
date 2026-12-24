@@ -486,6 +486,8 @@ extension L10n {
             "820 kB 3.5\" 82 tracks, 10 sectors, DSDD",
         "Sprache":
             "Language",
+        "Systemsprache (%@)":
+            "System Language (%@)",
         "Gilt für Oberfläche, Meldungen und Protokoll. Was schon im Protokoll steht, bleibt in seiner Sprache.":
             "Applies to the interface, messages and the log. What is already in the log stays in its language.",
         "Abbild geöffnet: %@ (%@, %@ kB)":

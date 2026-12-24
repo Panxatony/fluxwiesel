@@ -57,14 +57,19 @@ enum Outcome: Sendable {
 @MainActor
 @Observable
 final class AppModel {
-    /// The language of the interface. Changing it rebuilds the windows; text
-    /// already in the log stays as it was written.
-    var language: Language {
+    /// The language chosen in the settings; nil follows the system. Changing
+    /// it rebuilds the windows; text already in the log stays as it was
+    /// written.
+    var chosenLanguage: Language? {
         didSet {
             L10n.language = language
-            UserDefaults.standard.set(language.rawValue, forKey: "language")
+            // Nothing stored means the system language, also when that changes.
+            defaults.set(chosenLanguage?.rawValue, forKey: "language")
         }
     }
+    /// The language of the interface.
+    var language: Language { chosenLanguage ?? .system }
+    private let defaults: UserDefaults
 
     // Configuration.
     var devices: [DeviceInfo] = []
@@ -135,8 +140,9 @@ final class AppModel {
     }
 
     /// Tests pass false to leave attached hardware and the network alone.
-    init(findsDevices: Bool = true) {
-        language = UserDefaults.standard.string(forKey: "language").flatMap(Language.init(rawValue:)) ?? .system
+    init(findsDevices: Bool = true, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        chosenLanguage = defaults.string(forKey: "language").flatMap(Language.init(rawValue:))
         L10n.language = language
         if findsDevices { refreshDevices() }
     }

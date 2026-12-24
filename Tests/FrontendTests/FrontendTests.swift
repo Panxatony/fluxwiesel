@@ -107,3 +107,28 @@ private func modelWithBadTrack() async throws -> AppModel {
     #expect(model.errorMessage == nil)
     #expect(try FluxFiles.openSource(url).availableTracks == [CylinderHead(0, 0)])
 }
+
+// MARK: - Language
+
+@Test @MainActor func languageFollowsTheSystemUnlessChosen() throws {
+    let name = "fluxwiesel-tests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: name))
+    let before = L10n.language
+    defer {
+        defaults.removePersistentDomain(forName: name)
+        L10n.language = before
+    }
+    let model = AppModel(findsDevices: false, defaults: defaults)
+    #expect(model.chosenLanguage == nil)
+    #expect(model.language == .system)
+
+    for language in Language.allCases {
+        model.chosenLanguage = language
+        #expect(L10n.language == language)
+        // The choice outlives the app.
+        #expect(AppModel(findsDevices: false, defaults: defaults).chosenLanguage == language)
+    }
+    model.chosenLanguage = nil
+    #expect(L10n.language == .system)
+    #expect(defaults.string(forKey: "language") == nil)
+}
