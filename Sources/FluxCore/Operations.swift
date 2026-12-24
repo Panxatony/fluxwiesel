@@ -15,6 +15,18 @@ public enum ImageFiles {
         return image(from: data, layout: layout)
     }
 
+    /// Reads an image that is to be written to a disk, which has to be of
+    /// exactly the format's size: anything else is the wrong file or the
+    /// wrong format, and would cost the disk its contents to find out.
+    public static func readComplete(_ url: URL, format: DiskFormat) throws -> DiskImage {
+        let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int
+        if let size, size != format.layout.totalBytes {
+            throw FluxError(
+                L("\(url.lastPathComponent) hat \(size) Bytes, das Format \(format.name) verlangt \(format.layout.totalBytes)"))
+        }
+        return try read(url, layout: format.layout)
+    }
+
     /// The sectors of a raw image, as far as the bytes go.
     public static func image(from data: [UInt8], layout: DiskLayout) -> DiskImage {
         var image = DiskImage()
@@ -47,7 +59,7 @@ public enum ImageFiles {
     }
 
     public static func write(_ image: DiskImage, layout: DiskLayout, to url: URL) throws {
-        try Data(bytes(of: image, layout: layout)).write(to: url)
+        try Data(bytes(of: image, layout: layout)).write(to: url, options: .atomic)
     }
 
     /// Track reports for an image that came from a file rather than a drive,
@@ -151,6 +163,16 @@ public struct ReadResult: Sendable {
     public var image = DiskImage()
     public var tracks: [TrackReport] = []
     public var badSectors: Int { tracks.reduce(0) { $0 + $1.sectors.count - $1.goodSectors } }
+
+    /// Takes over the state of one track after it was read again.
+    public mutating func update(with report: TrackReport) {
+        for sector in report.sectors where sector.status != .missing { image.put(sector) }
+        if let index = tracks.firstIndex(where: { $0.location == report.location }) {
+            tracks[index] = report
+        } else {
+            tracks.append(report)
+        }
+    }
 }
 
 // MARK: - Reading
@@ -174,10 +196,7 @@ public enum DiskOperations {
                 location, from: source, format: format, drive: drive, settings: settings,
                 attempts: source.canRetry ? settings.retries + 1 : 1, previous: nil,
                 copyFluxTo: sink, monitor: monitor)
-            for sector in report.sectors where sector.status != .missing {
-                result.image.put(sector)
-            }
-            result.tracks.append(report)
+            result.update(with: report)
             monitor.report(.track(report))
             monitor.report(.progress(done: index + 1, total: locations.count))
         }
@@ -209,10 +228,7 @@ public enum DiskOperations {
                     result.tracks[index].location, from: source, format: format, drive: drive,
                     settings: settings, attempts: 1, previous: result.tracks[index],
                     copyFluxTo: nil, monitor: monitor)
-                for sector in report.sectors where sector.status != .missing {
-                    result.image.put(sector)
-                }
-                result.tracks[index] = report
+                result.update(with: report)
                 monitor.report(.track(report))
                 monitor.report(.progress(done: done + 1, total: bad.count))
             }
@@ -228,6 +244,8 @@ public enum DiskOperations {
         copyFluxTo sink: FluxSink?, monitor: OperationMonitor
     ) throws -> TrackReport {
         let layout = try format.layout.trackLayout(location, drive: drive)
+        let stored = source.storedReads(of: layout.physical)
+        let maxAttempts = max(maxAttempts, stored)
         var report = previous ?? TrackReport(location: location, physical: layout.physical, sectors: [])
         var unexpected = Set(report.unexpected)
         var best: [Int: Sector] = [:]
@@ -242,7 +260,9 @@ public enum DiskOperations {
             // After a failure, approach the track afresh: the head rarely
             // lands in exactly the same place twice.
             if attempt > 1 || previous != nil { try source.prepareRetry(layout.physical) }
-            let fluxmap = try source.readFlux(layout.physical)
+            let fluxmap =
+                stored > 1
+                ? try source.readFlux(layout.physical, attempt: attempt - 1) : try source.readFlux(layout.physical)
             try sink?.writeFlux(layout.physical, fluxmap)
             monitor.report(.flux(layout.physical, fluxmap))
             report.fluxDurationNs = fluxmap.durationNs
@@ -273,7 +293,10 @@ public enum DiskOperations {
     ) {
         for sector in decoded.sectors {
             guard sector.id.cylinder == layout.logical.cylinder, sector.id.head == layout.logical.head,
-                layout.sectorIDs.contains(sector.id.sector)
+                layout.sectorIDs.contains(sector.id.sector),
+                // A sector of another size is not one of this format, however
+                // well it reads; cut to size it would pass for good data.
+                sector.encodedSize == 0 || sector.encodedSize == layout.sectorSize
             else {
                 unexpected.insert(sector.id)
                 continue
@@ -315,15 +338,17 @@ public enum DiskOperations {
         let locations = format.layout.logicalLocations
         var result = WriteResult()
 
+        // Look for gaps before the first track is touched, not halfway through.
+        for location in locations {
+            for id in format.layout.sectorIDs where image[location.cylinder, location.head, id] == nil {
+                throw FluxError(L("Sektor \(location.cylinder).\(location.head).\(id) fehlt im Abbild"))
+            }
+        }
+
         for (index, location) in locations.enumerated() {
             try monitor.checkCancelled()
             let layout = try format.layout.trackLayout(location, drive: driveDensity)
-            let sectors = try layout.sectorIDs.map { id -> Sector in
-                guard let sector = image[location.cylinder, location.head, id] else {
-                    throw FluxError(L("Sektor \(location.cylinder).\(location.head).\(id) fehlt im Abbild"))
-                }
-                return sector
-            }
+            let sectors = layout.sectorIDs.compactMap { image[location.cylinder, location.head, $0] }
             let fluxmap = try encoder.encode(layout: layout, sectors: sectors)
             var report = TrackReport(location: location, physical: layout.physical, sectors: sectors)
             report.fluxDurationNs = fluxmap.durationNs

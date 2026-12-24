@@ -88,10 +88,14 @@ public class TrackDecoder {
                     sector.dataEndNs = after.ns
                     track.records.append(
                         FluxRecord(startNs: before.ns, endNs: after.ns, clockNs: sector.clockNs))
-                } else {
-                    reader.findEvent(Flux.pulse)
-                    resetPLL(clockNs: sector.clockNs)
                 }
+                // What followed the header may not have been this sector's
+                // data at all: with a damaged data mark the search finds the
+                // next header, or something in the data that looks like a
+                // mark. Go over that stretch again for headers, so that one
+                // damaged sector doesn't take its neighbour along. The record
+                // at this position is read as a header next, so this advances.
+                if sector.status != .ok { reader.seek(before) }
             }
 
             if sector.status != .missing, shouldKeep(sector) { track.sectors.append(sector) }

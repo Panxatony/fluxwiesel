@@ -64,6 +64,21 @@ public protocol EditableVolume: DiskVolume {
     func deleting(_ entry: FileEntry) throws -> Self
 }
 
+/// What came of copying files from a disk to the Mac.
+public struct ExportResult: Sendable {
+    public var written = 0
+    /// Files that could not be read, with the reason.
+    public var failed: [(path: String, reason: String)] = []
+
+    /// A message naming the files left out, or nil if there are none.
+    public var failureDescription: String? {
+        guard !failed.isEmpty else { return nil }
+        let shown = failed.prefix(10).map { "\($0.path) (\($0.reason))" }.joined(separator: "\n")
+        return L("\(failed.count) Dateien ließen sich nicht lesen und fehlen:") + "\n" + shown
+            + (failed.count > 10 ? "\n…" : "")
+    }
+}
+
 public enum Filesystems {
     /// Recognises the filesystem in a raw sector image, if it is one we know.
     public static func open(_ bytes: [UInt8]) -> DiskVolume? {
@@ -75,31 +90,41 @@ public enum Filesystems {
     }
 
     /// Writes the files below `entries` into `directory`, recreating the
-    /// directory structure. Returns the number of files written.
+    /// directory structure. A file that is damaged on the disk is left out
+    /// and named in the result; the others are still copied.
     @discardableResult
     public static func export(
         _ entries: [FileEntry], of volume: DiskVolume, to directory: URL
-    ) throws -> Int {
-        var count = 0
+    ) throws -> ExportResult {
+        var result = ExportResult()
         for entry in entries {
             let target = directory.appendingPathComponent(safeName(entry.name))
             if entry.isDirectory {
                 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-                count += try export(entry.children ?? [], of: volume, to: target)
+                let below = try export(entry.children ?? [], of: volume, to: target)
+                result.written += below.written
+                result.failed += below.failed
             } else {
-                try Data(try volume.contents(of: entry)).write(to: target)
+                let contents: [UInt8]
+                do {
+                    contents = try volume.contents(of: entry)
+                } catch {
+                    result.failed.append((entry.path, error.localizedDescription))
+                    continue
+                }
+                try Data(contents).write(to: target)
                 if let modified = entry.modified {
                     try? FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: target.path)
                 }
-                count += 1
+                result.written += 1
             }
         }
-        return count
+        return result
     }
 
     /// A name from a disk must not be able to climb out of the target folder.
     static func safeName(_ name: String) -> String {
-        let cleaned = name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        let cleaned = String(name.map { "/:\0".contains($0) ? "_" : $0 })
         return cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "_" : cleaned
     }
 }
@@ -166,9 +191,15 @@ public struct AmigaVolume: DiskVolume {
         let minutes = be32(block, offset + 4)
         let ticks = be32(block, offset + 8)
         guard days < 36_500, minutes < 1440, ticks < 3000 else { return nil }
-        // 1978-01-01 is 252 460 800 s after the Unix epoch.
-        return Date(
-            timeIntervalSince1970: 252_460_800 + Double(days) * 86_400 + Double(minutes) * 60 + Double(ticks) / 50)
+        // The Amiga keeps local time and knows no time zones.
+        var parts = DateComponents()
+        parts.year = 1978
+        parts.month = 1
+        parts.day = 1 + days
+        parts.hour = minutes / 60
+        parts.minute = minutes % 60
+        parts.second = ticks / 50
+        return Calendar(identifier: .gregorian).date(from: parts)
     }
 
     private mutating func directory(
@@ -214,7 +245,8 @@ public struct AmigaVolume: DiskVolume {
             throw FluxError(L("\(file.name) lässt sich nicht lesen"))
         }
         var data: [UInt8] = []
-        data.reserveCapacity(file.size)
+        // The size comes from the disk and may be damaged.
+        data.reserveCapacity(min(file.size, bytes.count))
         var header = first
         var visited: Set<Int> = [file.locator]
 
@@ -289,7 +321,10 @@ public struct FATVolume: DiskVolume {
         rootOffset = fatOffset + fats * sectorsPerFAT * sectorSize
         dataOffset = rootOffset + rootEntries * 32
         guard dataOffset < bytes.count else { return nil }
-        clusterCount = (min(totalSectors * sectorSize, bytes.count) - dataOffset) / clusterSize
+        // Clusters the FAT has no entry for (12 bits each, two reserved)
+        // can't be used; looking them up would run into what follows the FAT.
+        clusterCount = min(
+            (min(totalSectors * sectorSize, bytes.count) - dataOffset) / clusterSize, fatSize * 2 / 3 - 2)
         // More clusters than that would make it FAT16, which floppies don't use.
         guard clusterCount > 0, clusterCount < 4085 else { return nil }
 

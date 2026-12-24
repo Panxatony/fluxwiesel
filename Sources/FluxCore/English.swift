@@ -592,5 +592,31 @@ extension L10n {
             " · %@ kB free",
         " · geändert, nicht gesichert":
             " · changed, not saved",
+        "%@ hat %@ Bytes, das Format %@ verlangt %@":
+            "%@ has %@ bytes, the format %@ needs %@",
+        "%@ Dateien ließen sich nicht lesen und fehlen:":
+            "%@ files could not be read and are missing:",
+        "Unbekanntes Kommando '%@'; siehe \"fluxwiesel-cli help\"":
+            "Unknown command '%@'; see \"fluxwiesel-cli help\"",
+        "Unbekannte Option: %@":
+            "Unknown option: %@",
+        "Ungültiger Wert '%@' für --%@":
+            "Invalid value '%@' for --%@",
+        "Sichere Flux nach %@ …":
+            "Saving flux to %@ …",
+        "Abbild mit %@ fehlerhaften Sektoren sichern?":
+            "Save an image with %@ bad sectors?",
+        "Fehlende Sektoren werden mit Nullen gefüllt, beschädigte so gesichert, wie sie gelesen wurden. Der Datei sieht man das später nicht an.":
+            "Missing sectors are filled with zeros, damaged ones saved as they were read. The file will not show it later.",
+        "Trotzdem sichern":
+            "Save Anyway",
+        "Laufenden Vorgang abbrechen und beenden?":
+            "Stop the running operation and quit?",
+        "%@\n\nWird gerade geschrieben, bleibt die Diskette oder Datei unvollständig.":
+            "%@\n\nIf something is being written, the disk or file stays incomplete.",
+        "Weiterarbeiten":
+            "Keep Working",
+        "Abbrechen und beenden":
+            "Stop and Quit",
     ]
 }

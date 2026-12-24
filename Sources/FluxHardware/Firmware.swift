@@ -97,7 +97,12 @@ public enum FirmwareCheck {
     /// Reads the installed version from the device and compares it with the
     /// newest release. Failing to reach the server is not an error.
     public static func status(of device: DeviceInfo) throws -> FirmwareStatus {
-        var status = FirmwareStatus(installed: try GreaseweazleDevice.firmwareVersion(path: device.path))
+        status(installed: try GreaseweazleDevice.firmwareVersion(path: device.path))
+    }
+
+    /// Compares a version already read from a device with the newest release.
+    public static func status(installed: FirmwareVersion) -> FirmwareStatus {
+        var status = FirmwareStatus(installed: installed)
         if let release = try? latestRelease() {
             status.latest = release.version
             status.releasePage = release.page

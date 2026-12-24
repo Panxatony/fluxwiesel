@@ -667,7 +667,7 @@ func amigaFilesAreListedAndRead(ffs: Bool) throws {
     #expect(try volume.contents(of: files[0]) == small)
     #expect(try volume.contents(of: files[1]) == large)
     // 5000 days after 1 January 1978.
-    #expect(files[0].modified == Date(timeIntervalSince1970: 252_460_800 + 5000 * 86_400))
+    #expect(files[0].modified == DateComponents(calendar: Calendar(identifier: .gregorian), year: 1978, month: 1, day: 5001).date)
 }
 
 /// A 720 kB FAT12 disk with a file, a directory, and a long file name.
@@ -763,7 +763,7 @@ private func makeFATDisk(file: [UInt8], nested: [UInt8]) -> [UInt8] {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fluxwiesel-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    #expect(try Filesystems.export(volume.entries, of: volume, to: folder) == 2)
+    #expect(try Filesystems.export(volume.entries, of: volume, to: folder).written == 2)
     #expect([UInt8](try Data(contentsOf: folder.appendingPathComponent("DOKU/Liesmich.txt"))) == nested)
 }
 
@@ -1041,4 +1041,150 @@ struct LanguageTests {
         }
         #expect(L10n.english.count > 200)
     }
+}
+
+// MARK: - Nothing lost, nothing passed off as good
+
+/// Track 0.0 of a format, with sectors of `size` bytes.
+private func encodedTrack(_ format: DiskFormat, size: Int = 512, ids: [Int]? = nil) throws -> (TrackLayout, Fluxmap) {
+    var disk = format.layout
+    disk.sectorSize = size
+    if let ids { disk.sectorIDs = ids }
+    let layout = try disk.trackLayout(CylinderHead(0, 0), drive: .eightyTrack)
+    let sectors = layout.sectorIDs.map {
+        Sector(id: SectorID(0, 0, $0), status: .ok, data: pseudoRandomBytes(size, seed: UInt64($0)))
+    }
+    return (layout, try format.makeEncoder(diskRotationNs: 200e6).encode(layout: layout, sectors: sectors))
+}
+
+@Test func imageOfWrongSizeTouchesNoTrack() throws {
+    let format = DiskFormat.named("ibm.1440")!
+    let url = temporaryURL("amiga.adf")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try Data(count: 901_120).write(to: url)
+    #expect(throws: FluxError.self) { try ImageFiles.readComplete(url, format: format) }
+
+    // And an image with gaps is refused before the first track, not after 97.
+    let sink = MemoryFlux()
+    let short = try ImageFiles.read(url, layout: format.layout)
+    #expect(throws: FluxError.self) { try DiskOperations.write(short, to: sink, format: format) }
+    #expect(sink.tracks.isEmpty)
+}
+
+@Test func sectorsOfAnotherSizeAreNotGood() throws {
+    let format = DiskFormat.named("ibm.720_135")!
+    let source = MemoryFlux()
+    source.tracks[CylinderHead(0, 0)] = try encodedTrack(format, size: 1024, ids: [1, 2, 3, 4, 5]).1
+    let track = try DiskOperations.read(from: source, format: format).tracks[0]
+    #expect(track.goodSectors == 0)
+}
+
+@Test func damagedDataMarkCostsOnlyItsOwnSector() throws {
+    let format = DiskFormat.named("ibm.720_135")!
+    let (layout, flux) = try encodedTrack(format)
+    let start = format.makeDecoder().decode(flux, layout: layout).sectors[3].dataStartNs
+    var bytes = flux.bytes
+    var ticks = 0
+    for i in bytes.indices {
+        ticks += Int(bytes[i] & 0x3f)
+        let ns = Double(ticks) * Flux.nsPerTick
+        if ns > start, ns < start + 40_000 { bytes[i] &= ~Flux.pulse }
+    }
+    let decoded = format.makeDecoder().decode(Fluxmap(bytes: bytes), layout: layout)
+    #expect(Set(decoded.sectors.filter { $0.status == .ok }.map(\.id.sector)) == [1, 2, 3, 5, 6, 7, 8, 9])
+}
+
+@Test func scpKeepsTimeAndRevolutions() throws {
+    var random = pseudoRandomBytes(200_000, seed: 3).makeIterator()
+    var flux = Fluxmap()
+    flux.appendInterval(5000)
+    flux.appendPulse()
+    flux.appendIndex()
+    for _ in 0..<2 {
+        let start = flux.ticks
+        while flux.ticks - start < 2_400_000 {
+            flux.appendInterval([48, 72, 96][Int(random.next() ?? 7) % 3] + Int(random.next() ?? 3) % 5 - 2)
+            flux.appendPulse()
+        }
+        flux.appendIndex()
+    }
+    let marks = flux.indexMarksNs()
+    let length = marks[2] - marks[0]
+
+    // Saved and opened several times over, it must stay the same.
+    for _ in 0..<3 {
+        let url = temporaryURL("again.scp")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sink = SCPFluxSink(url: url, density: .eightyTrack)
+        try sink.writeFlux(CylinderHead(0, 0), flux)
+        try sink.close()
+        flux = try SCPFluxSource(url: url).readFlux(CylinderHead(0, 0))
+        #expect(flux.isIndexAligned)
+        #expect(flux.indexMarksNs().count == 3)
+        #expect(abs(flux.durationNs - length) < 1000)
+    }
+}
+
+@Test func laterReadsInFluxFileAreUsed() throws {
+    let format = DiskFormat.named("ibm.720_135")!
+    let good = try encodedTrack(format).1
+    let bad = Fluxmap(bytes: Array(good.bytes.prefix(good.bytes.count / 2)))
+    let url = temporaryURL("retries.flux")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let sink = FL2FluxSink(url: url, density: .eightyTrack, rotationNs: 200e6)
+    try sink.writeFlux(CylinderHead(0, 0), bad)
+    try sink.writeFlux(CylinderHead(0, 0), good)
+    try sink.close()
+    let source = try FL2FluxSource(url: url)
+    #expect(try DiskOperations.read(from: source, format: format).tracks[0].isGood)
+    #expect(try source.readFlux(CylinderHead(0, 0)).bytes == good.bytes)
+}
+
+@Test(arguments: [(26, .max), (26, UInt64(Int.max)), (16, .max)] as [(UInt64, UInt64)])
+func craftedFluxFileDoesNotCrash(key: UInt64, value: UInt64) {
+    func varint(_ value: UInt64) -> [UInt8] {
+        value < 128 ? [UInt8(value)] : [UInt8(value & 127) | 128] + varint(value >> 7)
+    }
+    let url = temporaryURL("crafted.flux")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try? Data(varint(8) + varint(0x466c_7578) + varint(key) + varint(value)).write(to: url)
+    _ = try? FL2FluxSource(url: url)
+}
+
+@Test func indexMarksCountWithoutPulses() throws {
+    let index: [UInt8] = [255, 1, 1, 1, 1, 1]
+    let space: [UInt8] = [255, 2, 1, 1, 201, 1]
+    // A blank disk: two index pulses and not a single flux change.
+    let blank = try GW.decodeStream(index + space + index + [0], sampleFrequency: 72e6)
+    #expect(blank.indexMarksNs().count == 2)
+    // The mark that ends a read comes after the last pulse.
+    let pulses = [UInt8](repeating: 200, count: 100)
+    #expect(try GW.decodeStream(index + pulses + [255, 1, 101, 1, 1, 1, 0], sampleFrequency: 72e6)
+        .indexMarksNs().count == 2)
+}
+
+@Test func exportGoesOnAfterDamagedFile() throws {
+    var bytes = makeFATDisk(file: pseudoRandomBytes(5000, seed: 8), nested: Array("ok".utf8))
+    let volume = try #require(Filesystems.open(bytes))
+    let whole = temporaryURL("whole")
+    let folder = temporaryURL("export")
+    defer { for url in [whole, folder] { try? FileManager.default.removeItem(at: url) } }
+    for url in [whole, folder] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+    #expect(try Filesystems.export(volume.entries, of: volume, to: whole).failureDescription == nil)
+
+    // COMMAND.COM starts at a cluster beyond the end of the disk.
+    let name = try #require((0..<112).first { bytes[(512 * 7 + $0 * 32)...].starts(with: Array("COMMAND ".utf8)) })
+    bytes.replaceSubrange((512 * 7 + name * 32 + 26)..<(512 * 7 + name * 32 + 28), with: [0xf0, 0x0f])
+    let damaged = try #require(Filesystems.open(bytes))
+    let result = try Filesystems.export(damaged.entries, of: damaged, to: folder)
+    #expect(result.written == 1)
+    #expect(result.failed.map(\.path) == ["COMMAND.COM"])
+}
+
+@Test func clustersBeyondTheFATAreNotOffered() throws {
+    let whole = try editableFATDisk()
+    var bytes = whole.bytes
+    bytes[22] = 1  // sectors per FAT; one has room for 339 clusters
+    let small = try #require(FATVolume(bytes))
+    #expect(small.freeBytes <= 339 * 1024)
 }

@@ -22,6 +22,9 @@ let package = Package(
         .executableTarget(name: "fluxwiesel-cli", dependencies: ["FluxCore", "FluxHardware"]),
         .executableTarget(name: "Fluxwiesel", dependencies: ["FluxCore", "FluxHardware"]),
         .testTarget(name: "FluxCoreTests", dependencies: ["FluxCore", "FluxHardware"]),
+        // The app model and the command line, tested without windows or a drive.
+        .testTarget(
+            name: "FrontendTests", dependencies: ["FluxCore", "FluxHardware", "Fluxwiesel", "fluxwiesel-cli"]),
     ],
     swiftLanguageModes: [.v6]
 )

@@ -176,12 +176,21 @@ public enum GW {
             lastEventFl = max(ticksFl, lastEventFl)
         }
 
+        /// Marks an index that no later pulse has brought out.
+        func emitPendingIndex() {
+            guard indexGw != -1 else { return }
+            emit(upTo: Int((Double(indexGw) * scale).rounded()), flags: Flux.index)
+            indexGw = -1
+        }
+
         while !br.eof {
             let b = br.read8()
             if b == 0 { break }
             if b == 255 {
                 switch br.read8() {
-                case fluxOpIndex: indexGw = ticksGw + read28(&br)
+                case fluxOpIndex:
+                    emitPendingIndex()
+                    indexGw = ticksGw + read28(&br)
                 case fluxOpSpace: ticksGw += read28(&br)
                 case fluxOpAstable: _ = read28(&br)
                 case let op: throw FluxError(L("Greaseweazle: unbekannter Opcode \(op) im Flux-Datenstrom"))
@@ -204,6 +213,9 @@ public enum GW {
             }
             emit(upTo: ticksFl, flags: flags)
         }
+        // The index that ends a read can come after the last pulse, and on a
+        // blank disk there are no pulses at all.
+        emitPendingIndex()
         return Fluxmap(bytes: bytes)
     }
 

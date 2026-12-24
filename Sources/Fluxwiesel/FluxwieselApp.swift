@@ -103,6 +103,7 @@ enum Panels {
     }
 
     static func saveImage(_ model: AppModel) {
+        guard mayUseDamagedImage(model) else { return }
         if let url = save(L("Abbild sichern"), name: L("disk.\(model.shownFormat.imageExtension)")) {
             model.saveImage(to: url)
         }
@@ -147,6 +148,32 @@ enum Panels {
         alert.addButton(withTitle: L("Verwerfen"))
         alert.addButton(withTitle: L("Abbrechen"))
         return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Asks before an image with holes is passed off as a whole one.
+    static func mayUseDamagedImage(_ model: AppModel) -> Bool {
+        let bad = model.badImageSectors
+        guard bad > 0 else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("Abbild mit \(bad) fehlerhaften Sektoren sichern?")
+        alert.informativeText =
+            L("Fehlende Sektoren werden mit Nullen gefüllt, beschädigte so gesichert, wie sie gelesen wurden. Der Datei sieht man das später nicht an.")
+        alert.addButton(withTitle: L("Trotzdem sichern"))
+        alert.addButton(withTitle: L("Abbrechen"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Asks before quitting in the middle of an operation.
+    static func mayInterrupt(_ model: AppModel) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("Laufenden Vorgang abbrechen und beenden?")
+        alert.informativeText =
+            L("\(model.activity)\n\nWird gerade geschrieben, bleibt die Diskette oder Datei unvollständig.")
+        alert.addButton(withTitle: L("Weiterarbeiten"))
+        alert.addButton(withTitle: L("Abbrechen und beenden"))
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     static func read(_ model: AppModel) {
@@ -208,6 +235,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model = Self.model else { return .terminateNow }
-        return Panels.mayDiscardChanges(model) ? .terminateNow : .terminateCancel
+        guard Panels.mayDiscardChanges(model) else { return .terminateCancel }
+        guard model.isBusy else { return .terminateNow }
+        guard Panels.mayInterrupt(model) else { return .terminateCancel }
+        // Let the track in progress finish and the drive be switched off.
+        model.stop()
+        Task {
+            while model.isBusy { try? await Task.sleep(for: .milliseconds(50)) }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

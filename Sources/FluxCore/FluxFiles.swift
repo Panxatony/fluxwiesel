@@ -10,6 +10,11 @@ public protocol FluxSource: AnyObject {
     var availableTracks: [CylinderHead]? { get }
     /// Reads one physical track. Returns an empty fluxmap if there is none.
     func readFlux(_ location: CylinderHead) throws -> Fluxmap
+    /// How many reads of a track the source has on file. A flux file made
+    /// with retries holds the failed attempts as well as the good one.
+    func storedReads(of location: CylinderHead) -> Int
+    /// One of those reads, counted from 0.
+    func readFlux(_ location: CylinderHead, attempt: Int) throws -> Fluxmap
     /// Length of one revolution as recorded in a flux file, for captures
     /// whose tracks don't carry two index marks to measure it from.
     var recordedRotationNs: Double? { get }
@@ -21,6 +26,8 @@ public protocol FluxSource: AnyObject {
 
 extension FluxSource {
     public func prepareRetry(_ location: CylinderHead) throws {}
+    public func storedReads(of location: CylinderHead) -> Int { 1 }
+    public func readFlux(_ location: CylinderHead, attempt: Int) throws -> Fluxmap { try readFlux(location) }
     public var recordedRotationNs: Double? { nil }
     public var canRetry: Bool { false }
     public var driveDensity: TrackDensity? { nil }
@@ -149,25 +156,32 @@ public final class SCPFluxSource: FluxSource {
 
         var br = ByteReader(data, at: offset + 4)
         var fluxmap = Fluxmap()
-        var pending = 0
-        for revolution in 0..<revolutions {
+        // Converted on absolute time, so that rounding doesn't add up over
+        // the tens of thousands of intervals of a track.
+        var samples = 0
+        for _ in 0..<revolutions {
             br.skip(4)  // index time
             let length = br.readLe32()
             let dataOffset = br.readLe32()
-            if revolution != 0 { fluxmap.appendIndex() }
+            guard length > 0 else { continue }
+            // Revolutions run from index to index: the first mark is at the
+            // very start, and each revolution ends with one.
+            if fluxmap.isEmpty { fluxmap.appendIndex() }
 
             var cells = ByteReader(data, at: offset + dataOffset)
             for _ in 0..<length {
                 if cells.eof { break }
                 let interval = cells.readBe16()
                 if interval != 0 {
-                    fluxmap.appendInterval(Int(Double(interval + pending) * resolutionNs / Flux.nsPerTick))
+                    samples += interval
+                    let now = Int((Double(samples) * resolutionNs / Flux.nsPerTick).rounded())
+                    fluxmap.appendInterval(now - fluxmap.ticks)
                     fluxmap.appendPulse()
-                    pending = 0
                 } else {
-                    pending += 0x10000
+                    samples += 0x10000
                 }
             }
+            fluxmap.appendIndex()
         }
         return fluxmap
     }
@@ -198,24 +212,40 @@ public final class SCPFluxSink: FluxSink {
         // -1 means we're before the first index pulse.
         var revolution = -1
         var revTicks = 0
-        var ticksSinceLastPulse = 0
         var startOffset = 0
+        // Converted on absolute time, so that rounding doesn't add up.
+        var ticks = 0
+        var samplesWritten = 0
 
         while revolution < 5 {
             let event = reader.nextEvent()
-            ticksSinceLastPulse += event.ticks
+            ticks += event.ticks
             revTicks += event.ticks
+
+            // A pulse at the very moment of an index mark still belongs to
+            // the revolution that ends there.
+            if event.event & Int(Flux.pulse) != 0 {
+                let now = Int((Double(ticks) * Flux.nsPerTick / SCP.sampleNs).rounded())
+                var t = max(now - samplesWritten, 1)
+                samplesWritten += t
+                while t > 0x10000 {
+                    flux.writeBe16(0)
+                    t -= 0x10000
+                }
+                // 0 means "add 65536", so that value itself can't be stored.
+                flux.writeBe16(min(t, 0xffff))
+            }
 
             // If we reach the end without having seen a complete revolution,
             // assume the whole track is one revolution. Duplicate index
             // pulses are discarded.
             let isIndex = event.event != Flux.eof && event.event & Int(Flux.index) != 0
-            if (reader.eof && revolution <= 0) || (isIndex && revTicks > 0) {
+            if (reader.eof && revolution <= 0) || (isIndex && (revTicks > 0 || revolution == -1)) {
                 if reader.eof && revolution == -1 { revolution = 0 }
                 if revolution >= 0 {
                     revolutionRecords.append(
                         (
-                            Int(Double(revTicks) * Flux.nsPerTick / SCP.sampleNs),
+                            Int((Double(revTicks) * Flux.nsPerTick / SCP.sampleNs).rounded()),
                             (flux.pos - startOffset) / 2,
                             startOffset + SCP.trackHeaderSize
                         ))
@@ -225,16 +255,6 @@ public final class SCPFluxSink: FluxSink {
                 startOffset = flux.pos
             }
             if reader.eof { break }
-
-            if event.event & Int(Flux.pulse) != 0 {
-                var t = Int(Double(ticksSinceLastPulse) * Flux.nsPerTick / SCP.sampleNs)
-                while t >= 0x10000 {
-                    flux.writeBe16(0)
-                    t -= 0x10000
-                }
-                flux.writeBe16(t)
-                ticksSinceLastPulse = 0
-            }
         }
 
         revolutionCount = max(revolutionCount, revolutionRecords.count)
@@ -270,7 +290,7 @@ public final class SCPFluxSink: FluxSink {
         header.write8(heads == [0] ? 1 : heads == [1] ? 2 : 0)
         header.write8(0)  // 25 ns resolution
         header.writeLe32(checksum)
-        try Data(header.data + body.data).write(to: url)
+        try Data(header.data + body.data).write(to: url, options: .atomic)
     }
 }
 
@@ -300,14 +320,15 @@ public final class FL2FluxSource: FluxSource {
         do {
             for field in try Protobuf.parse(data) {
                 switch (field.number, field.value) {
-                case (2, .varint(let v)): version = Int(v)
+                case (2, .varint(let v)): version = Int(clamping: v)
                 case (3, .bytes(let trackBytes)):
                     var location = CylinderHead(0, 0)
                     var flux: [[UInt8]] = []
                     for sub in try Protobuf.parse(trackBytes) {
                         switch (sub.number, sub.value) {
-                        case (1, .varint(let v)): location.cylinder = Int(v)
-                        case (2, .varint(let v)): location.head = Int(v)
+                        case (1, .varint(let v)) where v < 256: location.cylinder = Int(v)
+                        case (2, .varint(let v)) where v < 2: location.head = Int(v)
+                        case (1, _), (2, _): throw FluxError(L("protobuf: truncated"))
                         case (3, .bytes(let b)): flux.append(b)
                         default: break
                         }
@@ -339,8 +360,19 @@ public final class FL2FluxSource: FluxSource {
         (tracks[location] ?? []).map { Fluxmap(bytes: $0) }
     }
 
+    public func storedReads(of location: CylinderHead) -> Int { max(tracks[location]?.count ?? 0, 1) }
+
+    public func readFlux(_ location: CylinderHead, attempt: Int) throws -> Fluxmap {
+        let reads = tracks[location] ?? []
+        return reads.indices.contains(attempt) ? Fluxmap(bytes: reads[attempt]) : Fluxmap()
+    }
+
+    /// The last read, since reading stops at the one that worked. Fragments,
+    /// as old files can have at the end, don't count.
     public func readFlux(_ location: CylinderHead) throws -> Fluxmap {
-        readAll(location).first ?? Fluxmap()
+        let reads = readAll(location)
+        let longest = reads.map(\.ticks).max() ?? 0
+        return reads.last { $0.ticks * 10 >= longest * 9 } ?? Fluxmap()
     }
 }
 
@@ -373,7 +405,7 @@ public final class FL2FluxSink: FluxSink {
         }
         out.double(4, rotationMs)
         out.varint(6, density == .fortyTrack ? 1 : 2)
-        try Data(out.data).write(to: url)
+        try Data(out.data).write(to: url, options: .atomic)
     }
 }
 
@@ -417,8 +449,9 @@ enum Protobuf {
             case 0: fields.append((number, .varint(try varint())))
             case 1: fields.append((number, .fixed64(try fixed(8))))
             case 2:
-                let length = Int(try varint())
-                guard length >= 0, pos + length <= data.count else { throw FluxError(L("protobuf: truncated")) }
+                guard let length = Int(exactly: try varint()), length <= data.count - pos else {
+                    throw FluxError(L("protobuf: truncated"))
+                }
                 fields.append((number, .bytes(Array(data[pos..<(pos + length)]))))
                 pos += length
             case 5: fields.append((number, .fixed32(UInt32(try fixed(4)))))
@@ -478,7 +511,7 @@ public final class KryofluxFluxSource: FluxSource {
         for file in contents where file.pathExtension.lowercased() == "raw" {
             // Names end in NN.S.raw.
             let parts = file.deletingPathExtension().lastPathComponent.split(separator: ".")
-            guard parts.count >= 2, let head = Int(parts[parts.count - 1]),
+            guard parts.count >= 2, let head = Int(parts[parts.count - 1]), (0...1).contains(head),
                 let cylinder = Int(parts[parts.count - 2].suffix(2))
             else { continue }
             files[CylinderHead(cylinder, head)] = file
@@ -525,19 +558,20 @@ public enum Kryoflux {
 
         // Pass 2: read the flux.
         var fluxmap = Fluxmap()
-        var extraSclks = 0
+        // Absolute time, so that rounding doesn't add up.
+        var sclks = 0
         var streamDelta = 0
         var nextIndex = 0
         br = ByteReader(bytes)
 
-        func emit(_ sclks: Int) {
+        func emit(_ interval: Int) {
             if nextIndex < indexMarks.count, br.pos >= indexMarks[nextIndex] + streamDelta {
                 fluxmap.appendIndex()
                 nextIndex += 1
             }
-            fluxmap.appendInterval(Int(Double(sclks + extraSclks) * ticksPerSclk))
+            sclks += interval
+            fluxmap.appendInterval(Int((Double(sclks) * ticksPerSclk).rounded()) - fluxmap.ticks)
             fluxmap.appendPulse()
-            extraSclks = 0
         }
 
         read: while !br.eof {
@@ -557,7 +591,7 @@ public enum Kryoflux {
             case 0x08: break  // Nop1
             case 0x09: br.skip(1)  // Nop2
             case 0x0a: br.skip(2)  // Nop3
-            case 0x0b: extraSclks += 0x10000  // Ovl16
+            case 0x0b: sclks += 0x10000  // Ovl16
             case 0x0c: emit(br.readBe16())  // Flux3
             default: emit(b)  // Flux1
             }

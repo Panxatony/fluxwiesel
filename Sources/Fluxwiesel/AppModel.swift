@@ -37,7 +37,17 @@ enum ImageSource: Sendable {
     }
 }
 
-private enum Outcome: Sendable {
+/// What the track and flux events of an operation do to the disk on show.
+enum EventUse: Sendable {
+    /// They are what is shown.
+    case show
+    /// They improve the last read, image included.
+    case merge
+    /// They belong to another disk.
+    case ignore
+}
+
+enum Outcome: Sendable {
     case read(ReadResult)
     case done(String)
     case detected(DetectionResult)
@@ -97,24 +107,38 @@ final class AppModel {
     var errorMessage: String?
 
     private var worker: Task<Outcome, Error>?
+    /// The firmware query that may hold the serial port at the moment.
+    private var portCheck: Task<FirmwareVersion?, Never>?
     /// The last read, kept so that bad tracks can be gone over again.
     private var lastRead: ReadResult?
+    /// What the events of the running operation mean for the disk on show.
+    private var eventUse = EventUse.show
 
     /// True if there is a read with bad sectors and a drive to re-read from.
     var canReread: Bool { isDeviceSelected && (lastRead?.badSectors ?? 0) > 0 }
 
     var format: DiskFormat { DiskFormat.named(formatID) ?? DiskFormat.all[0] }
     var badSectors: Int { tracks.values.reduce(0) { $0 + $1.sectors.count - $1.goodSectors } }
+    /// Sectors of the image itself that are missing or damaged. The map can
+    /// say something else: after writing it shows what the disk reads like.
+    var badImageSectors: Int {
+        guard let image else { return 0 }
+        let layout = shownFormat.layout
+        return layout.logicalLocations.reduce(0) { count, location in
+            count + layout.sectorIDs.count { image[location.cylinder, location.head, $0]?.status != .ok }
+        }
+    }
     var hasFlux: Bool { !flux.isEmpty }
     var isDeviceSelected: Bool {
         if case .device = endpoint { return true }
         return false
     }
 
-    init() {
+    /// Tests pass false to leave attached hardware and the network alone.
+    init(findsDevices: Bool = true) {
         language = UserDefaults.standard.string(forKey: "language").flatMap(Language.init(rawValue:)) ?? .system
         L10n.language = language
-        refreshDevices()
+        if findsDevices { refreshDevices() }
     }
 
     /// Firmware status of the selected device, if known.
@@ -130,8 +154,13 @@ final class AppModel {
         firmware = firmware.filter { id, _ in devices.contains { $0.id == id } }
         Task {
             for device in devices {
-                let status = await Task.detached { try? FirmwareCheck.status(of: device) }.value
-                guard let status, !isBusy else { continue }
+                guard !isBusy else { return }
+                // Operations wait for this part, which holds the port only
+                // briefly, but not for the answer from the network.
+                let check = Task.detached { try? GreaseweazleDevice.firmwareVersion(path: device.path) }
+                portCheck = check
+                guard let installed = await check.value else { continue }
+                let status = await Task.detached { FirmwareCheck.status(installed: installed) }.value
                 if status.updateAvailable, firmware[device.id] != status { info(status.summary) }
                 firmware[device.id] = status
             }
@@ -159,19 +188,21 @@ final class AppModel {
     /// Runs a blocking operation off the main actor, feeding its events back
     /// in order.
     /// `then` runs after the operation if it succeeded, to chain another.
-    private func run(
-        _ title: String, then: (@MainActor () -> Void)? = nil,
+    func run(
+        _ title: String, use: EventUse = .show, then: (@MainActor () -> Void)? = nil,
         _ body: @escaping @Sendable (OperationMonitor) throws -> Outcome
     ) {
         guard !isBusy else { return }
         isBusy = true
         activity = title
         progress = 0
+        eventUse = use
         info(title)
 
         let (events, continuation) = AsyncStream<OperationEvent>.makeStream()
-        let worker = Task.detached(priority: .userInitiated) {
+        let worker = Task.detached(priority: .userInitiated) { [portCheck] in
             defer { continuation.finish() }
+            _ = await portCheck?.value
             return try body(
                 OperationMonitor(report: { continuation.yield($0) }, isCancelled: { Task.isCancelled }))
         }
@@ -214,6 +245,8 @@ final class AppModel {
             } catch {
                 fail(error.localizedDescription)
             }
+            // A re-read that was stopped has still recovered something.
+            if use == .merge, !succeeded { openVolume() }
             isBusy = false
             self.worker = nil
             if succeeded { then?() }
@@ -223,8 +256,14 @@ final class AppModel {
     private func handle(_ event: OperationEvent) {
         switch event {
         case .log(let text): info(text)
+        case .track where eventUse == .ignore, .flux where eventUse == .ignore: break
         case .track(let report):
             tracks[report.location] = report
+            if eventUse == .merge {
+                // Keeps the image in step with the map, also if stopped.
+                lastRead?.update(with: report)
+                image = lastRead?.image
+            }
             if selection == nil { selection = report.location }
         case .flux(let location, let fluxmap): flux[location] = fluxmap
         case .progress(let done, let total): progress = Double(done) / Double(max(total, 1))
@@ -260,7 +299,11 @@ final class AppModel {
     func detectFormat(then: (@MainActor () -> Void)? = nil) {
         guard let endpoint else { return fail(L("Bitte zuerst ein Gerät oder eine Flux-Datei auswählen.")) }
         let drive = drive
-        run(L("Erkenne Format von \(endpoint.label) …"), then: then) { monitor in
+        // The disk in the drive need not be the one on show, so its flux must
+        // not get mixed in. With nothing on show there is only this disk.
+        let showsDisk = image != nil || !tracks.isEmpty
+        if !showsDisk { flux = [:] }
+        run(L("Erkenne Format von \(endpoint.label) …"), use: showsDisk ? .ignore : .show, then: then) { monitor in
             let source = try Self.openSource(endpoint, drive: drive, monitor: monitor)
             defer { source.close() }
             return .detected(
@@ -297,7 +340,7 @@ final class AppModel {
         var settings = DecoderSettings()
         settings.retries = retries
 
-        run(L("Lese fehlerhafte Spuren von \(endpoint.label) nach …")) { [settings] monitor in
+        run(L("Lese fehlerhafte Spuren von \(endpoint.label) nach …"), use: .merge) { [settings] monitor in
             let source = try Self.openSource(endpoint, drive: drive, monitor: monitor)
             defer { source.close() }
             return .read(
@@ -377,7 +420,7 @@ final class AppModel {
         run(L("Schreibe \(source.name) als \(format.name) nach \(destination.label) …")) { [settings] monitor in
             let image =
                 switch source {
-                case .file(let url): try ImageFiles.read(url, layout: format.layout)
+                case .file(let url): try ImageFiles.readComplete(url, format: format)
                 case .memory(let image, _): image
                 }
             switch destination {
@@ -460,8 +503,9 @@ final class AppModel {
     func exportFiles(_ entries: [FileEntry], to directory: URL) {
         guard let volume else { return }
         do {
-            let count = try Filesystems.export(entries, of: volume, to: directory)
-            info(L("\(count) Dateien nach \(directory.lastPathComponent) kopiert."))
+            let result = try Filesystems.export(entries, of: volume, to: directory)
+            info(L("\(result.written) Dateien nach \(directory.lastPathComponent) kopiert."))
+            if let failure = result.failureDescription { fail(failure) }
         } catch {
             fail(error.localizedDescription)
         }
@@ -528,10 +572,15 @@ final class AppModel {
                 }
                 return entry
             }
-            let values = try url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+            let values = try url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .fileSizeKey])
             let modified = values.contentModificationDate ?? Date()
             let name = url.lastPathComponent
             guard values.isDirectory == true else {
+                // Checked before reading: anything can be dropped here, also a
+                // file of many gigabytes.
+                guard values.fileSize ?? 0 <= volume.freeBytes else {
+                    throw FluxError(L("Auf dem Datenträger ist nicht genug Platz"))
+                }
                 count += 1
                 return try volume.addingFile(
                     named: name, data: [UInt8](try Data(contentsOf: url)), modified: modified, in: target)
@@ -566,9 +615,10 @@ final class AppModel {
 
     /// Takes back the last change to the files.
     func undoEdit() {
-        guard !isBusy, let bytes = undoStates.popLast(),
+        guard !isBusy, let bytes = undoStates.last,
             let volume = Filesystems.open(bytes) as? any EditableVolume
         else { return }
+        undoStates.removeLast()
         show(volume)
         info(L("Letzte Änderung widerrufen."))
     }
@@ -595,16 +645,18 @@ final class AppModel {
                     + "Bitte „Flux in Archivqualität lesen“ einschalten und erneut lesen, „Roh lesen“ verwenden "
                     + "oder als .flux sichern."))
         }
-        do {
-            let sink = try FluxFiles.openSink(
-                url, density: drive.density, rotationNs: shownFormat.nominalRotationNs)
-            for location in flux.keys.sorted() {
-                try sink.writeFlux(location, flux[location]!)
+        let flux = flux
+        let density = drive.density
+        let rotationNs = shownFormat.nominalRotationNs
+        run(L("Sichere Flux nach \(url.lastPathComponent) …")) { monitor in
+            let sink = try FluxFiles.openSink(url, density: density, rotationNs: rotationNs)
+            for (index, (location, fluxmap)) in flux.sorted(by: { $0.key < $1.key }).enumerated() {
+                if monitor.isCancelled() { throw CancellationError() }
+                try sink.writeFlux(location, fluxmap)
+                monitor.report(.progress(done: index + 1, total: flux.count))
             }
             try sink.close()
-            info(L("Flux gesichert: \(url.lastPathComponent) (\(flux.count) Spuren)"))
-        } catch {
-            fail(error.localizedDescription)
+            return .done(L("Flux gesichert: \(url.lastPathComponent) (\(flux.count) Spuren)"))
         }
     }
 }

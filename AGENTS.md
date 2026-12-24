@@ -26,9 +26,10 @@ swift Scripts/make-icon.swift Resources/AppIcon.png   # redraw the icon
 |:--|:--|
 | `Sources/FluxCore` | Pure logic, no hardware, no UI: flux model and PLL (`Fluxmap`, `Codec`), codecs (`IBM`, `Amiga`), formats (`Model`), flux files (`FluxFiles`), operations (`Operations`), format detection (`FormatDetector`), filesystems (`Filesystems`), translation (`Localization`, `English`) |
 | `Sources/FluxHardware` | Greaseweazle serial protocol (`Greaseweazle`), serial port and device discovery (`SerialPort`), firmware check (`Firmware`), `HardwareFlux` (device as `FluxSource`/`FluxSink`) |
-| `Sources/fluxwiesel-cli` | Command line tool, one `main.swift` |
+| `Sources/fluxwiesel-cli` | Command line tool: `Arguments` (parsing and checking), `main.swift` (commands) |
 | `Sources/Fluxwiesel` | SwiftUI app: `AppModel` (`@Observable @MainActor`), `Views`, `FluxwieselApp` (menus, panels) |
 | `Tests/FluxCoreTests` | Swift Testing tests for both libraries |
+| `Tests/FrontendTests` | Tests for `AppModel` and the command line arguments |
 
 ## Conventions
 

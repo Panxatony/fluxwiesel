@@ -1,0 +1,109 @@
+import FluxHardware
+import Foundation
+import Testing
+
+@testable import FluxCore
+@testable import Fluxwiesel
+@testable import fluxwiesel_cli
+
+// MARK: - Command line
+
+@Test(arguments: [
+    ["write", "--drvie", "b"], ["wirte"], ["read", "--retries", "many"], ["read", "--passes", "-1"],
+    ["rawread", "--head", "2"], ["rpm", "--revs", "0"], ["rawwrite", "-c", "1-x"], ["rawwrite", "-c", "9-3"],
+    ["rpm", "--drive", "c"], ["read", "-o"], ["read", "disk.img"],
+])
+func mistypedArgumentsAreRefused(arguments: [String]) {
+    #expect(throws: FluxError.self) { try Arguments(arguments).validate() }
+}
+
+@Test func validArgumentsAreUnderstood() throws {
+    let args = try Arguments(["rawwrite", "-s", "disk.scp", "--drive", "B", "-c", "3-7", "--revs", "2.5", "--40"])
+    try args.validate()
+    #expect(args.driveSettings.selection == .b)
+    #expect(args.driveSettings.revolutions == 2.5)
+    #expect(args.driveSettings.density == .fortyTrack)
+    #expect(try args.cylinders(default: 0...79) == 3...7)
+    for help in [[], ["--help"], ["help"], ["read", "--help"]] { try Arguments(help).validate() }
+}
+
+// MARK: - App model
+
+private let format = DiskFormat.named("ibm.720_135")!
+
+private func sector(_ location: CylinderHead, _ id: Int, _ status: SectorStatus = .ok) -> Sector {
+    Sector(
+        id: SectorID(location.cylinder, location.head, id), status: status,
+        data: [UInt8](repeating: UInt8(id), count: status == .ok ? 512 : 0))
+}
+
+private func report(_ location: CylinderHead, _ status: SectorStatus) -> TrackReport {
+    var image = DiskImage()
+    for id in format.layout.sectorIDs { image.put(sector(location, id)) }
+    var report = ImageFiles.reports(of: image, layout: format.layout).first { $0.location == location }!
+    report.sectors = format.layout.sectorIDs.map { sector(location, $0, status) }
+    return report
+}
+
+@MainActor
+private func finish(_ model: AppModel) async throws {
+    while model.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+}
+
+/// A model showing a disk of which only track 1.0 could not be read.
+@MainActor
+private func modelWithBadTrack() async throws -> AppModel {
+    let model = AppModel(findsDevices: false)
+    model.shownFormat = format
+    var result = ReadResult()
+    for location in format.layout.logicalLocations {
+        result.update(with: report(location, location == CylinderHead(1, 0) ? .missing : .ok))
+    }
+    model.run("read") { [result] monitor in
+        result.tracks.forEach { monitor.report(.track($0)) }
+        return .read(result)
+    }
+    try await finish(model)
+    return model
+}
+
+@Test @MainActor func stoppedRereadKeepsWhatItRecovered() async throws {
+    let model = try await modelWithBadTrack()
+    #expect(model.badSectors == 9)
+    #expect(model.badImageSectors == 9)
+    model.run("reread", use: .merge) { monitor in
+        monitor.report(.track(report(CylinderHead(1, 0), .ok)))
+        throw CancellationError()
+    }
+    try await finish(model)
+    #expect(model.badSectors == 0)
+    // What the map shows as good must be in the image that gets saved.
+    #expect(model.badImageSectors == 0)
+    #expect(model.image?[1, 0, 1]?.data.first == 1)
+}
+
+@Test @MainActor func detectingAnotherDiskLeavesTheOneOnShow() async throws {
+    let model = try await modelWithBadTrack()
+    let before = model.tracks.count
+    model.run("detect", use: .ignore) { monitor in
+        monitor.report(.flux(CylinderHead(0, 0), Fluxmap(bytes: [0x90])))
+        monitor.report(.track(report(CylinderHead(0, 0), .missing)))
+        return .done("done")
+    }
+    try await finish(model)
+    #expect(model.flux.isEmpty)
+    #expect(model.tracks.count == before)
+    #expect(model.badSectors == 9)
+}
+
+@Test @MainActor func fluxIsSavedAsAnOperation() async throws {
+    let model = AppModel(findsDevices: false)
+    model.flux[CylinderHead(0, 0)] = Fluxmap(bytes: [UInt8](repeating: 0x90, count: 1000))
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).flux")
+    defer { try? FileManager.default.removeItem(at: url) }
+    model.saveFlux(to: url)
+    #expect(model.isBusy)
+    try await finish(model)
+    #expect(model.errorMessage == nil)
+    #expect(try FluxFiles.openSource(url).availableTracks == [CylinderHead(0, 0)])
+}

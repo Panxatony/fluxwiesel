@@ -76,85 +76,6 @@ let usageEnglish = """
 
 func usageText() -> String { L10n.language == .english ? usageEnglish : usageGerman }
 
-struct Arguments {
-    var command = ""
-    var values: [String: String] = [:]
-    var flags: Set<String> = []
-
-    static let aliases = [
-        "-f": "format", "-s": "source", "-d": "dest", "-i": "input", "-o": "output", "-c": "cylinder",
-        "-h": "head",
-    ]
-    static let flagNames: Set<String> = ["hd", "40", "help", "no-verify"]
-
-    func validate() throws {
-        if let language = values["lang"], Language(rawValue: language.lowercased()) == nil {
-            throw FluxError(L("Ungültige Sprache '\(language)'; erlaubt sind de und en"))
-        }
-        if let drive = values["drive"], DriveSettings.Selection(rawValue: drive.lowercased()) == nil {
-            throw FluxError(L("Ungültiges Laufwerk '\(drive)'; erlaubt sind a, b, 0, 1 und 2"))
-        }
-    }
-
-    init(_ args: [String]) throws {
-        var rest = args[...]
-        command = rest.popFirst() ?? "help"
-        while let arg = rest.popFirst() {
-            let name = Self.aliases[arg] ?? (arg.hasPrefix("--") ? String(arg.dropFirst(2)) : nil)
-            guard let name else { throw FluxError(L("Unerwartetes Argument: \(arg)")) }
-            if Self.flagNames.contains(name) {
-                flags.insert(name)
-            } else {
-                guard let value = rest.popFirst() else { throw FluxError(L("Option \(arg) braucht einen Wert")) }
-                values[name] = value
-            }
-        }
-    }
-
-    func url(_ name: String) -> URL? { values[name].map { URL(fileURLWithPath: $0) } }
-
-    func required(_ name: String) throws -> String {
-        guard let value = values[name] else { throw FluxError(L("Option --\(name) fehlt")) }
-        return value
-    }
-
-    func format() throws -> DiskFormat {
-        let id = try required("format")
-        guard let format = DiskFormat.named(id) else {
-            throw FluxError(L("Unbekanntes Format '\(id)'; siehe \"fluxwiesel-cli formats\""))
-        }
-        return format
-    }
-
-    var driveSettings: DriveSettings {
-        var s = DriveSettings()
-        if let drive = values["drive"].flatMap({ DriveSettings.Selection(rawValue: $0.lowercased()) }) {
-            s.selection = drive
-        }
-        s.highDensity = flags.contains("hd")
-        if flags.contains("40") { s.density = .fortyTrack }
-        if let revs = values["revs"].flatMap(Double.init) { s.revolutions = revs }
-        return s
-    }
-
-    var decoderSettings: DecoderSettings {
-        var s = DecoderSettings()
-        if let retries = values["retries"].flatMap(Int.init) { s.retries = retries }
-        return s
-    }
-
-    /// Parses "N" or "A-B".
-    func cylinders(default range: ClosedRange<Int>) throws -> ClosedRange<Int> {
-        guard let text = values["cylinder"] else { return range }
-        let parts = text.split(separator: "-").compactMap { Int($0) }
-        switch parts.count {
-        case 1: return parts[0]...parts[0]
-        case 2 where parts[0] <= parts[1]: return parts[0]...parts[1]
-        default: throw FluxError(L("Ungültige Zylinderangabe '\(text)'"))
-        }
-    }
-}
-
 func openHardware(_ args: Arguments, settings: DriveSettings? = nil) throws -> HardwareFlux {
     let settings = settings ?? args.driveSettings
     if let path = args.values["device"] {
@@ -259,11 +180,11 @@ func run(_ args: Arguments) throws {
         try copy?.close()
         try ImageFiles.write(result.image, layout: format.layout, to: output)
         print(L("\(format.layout.totalBytes / 1024) kB nach \(output.lastPathComponent) geschrieben, \(result.badSectors) fehlerhafte Sektoren"))
-        if result.badSectors > 0 { exit(2) }
+        if result.badSectors > 0 { throw ExitStatus(code: 2) }
 
     case "write":
         let format = try args.format()
-        let image = try ImageFiles.read(URL(fileURLWithPath: try args.required("input")), layout: format.layout)
+        let image = try ImageFiles.readComplete(URL(fileURLWithPath: try args.required("input")), format: format)
         let density = args.driveSettings.density
         if let dest = args.url("dest") {
             let sink = try FluxFiles.openSink(dest, density: density, rotationNs: format.nominalRotationNs)
@@ -281,7 +202,7 @@ func run(_ args: Arguments) throws {
                 settings: args.decoderSettings, monitor: monitor)
             if let failure = result.failureDescription {
                 print(failure)
-                exit(2)
+                throw ExitStatus(code: 2)
             }
         }
         print(L("Fertig."))
@@ -339,14 +260,18 @@ func run(_ args: Arguments) throws {
         print(L("\(files.count) Dateien, \(files.reduce(0) { $0 + $1.size }) Bytes"))
         if let output = args.url("output") {
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-            let count = try Filesystems.export(volume.entries, of: volume, to: output)
-            print(L("\(count) Dateien nach \(output.path) kopiert."))
+            let result = try Filesystems.export(volume.entries, of: volume, to: output)
+            print(L("\(result.written) Dateien nach \(output.path) kopiert."))
+            if let failure = result.failureDescription {
+                print(failure)
+                throw ExitStatus(code: 2)
+            }
         }
 
     case "inspect":
         let source = try FluxFiles.openSource(URL(fileURLWithPath: try args.required("source")))
         let location = CylinderHead(
-            args.values["cylinder"].flatMap(Int.init) ?? 0, args.values["head"].flatMap(Int.init) ?? 0)
+            try args.cylinders(default: 0...0).lowerBound, args.values["head"].flatMap(Int.init) ?? 0)
         let fluxmap = try source.readFlux(location)
         let estimate = ClockEstimate(fluxmap)
         print(
@@ -375,6 +300,8 @@ do {
     let args = try Arguments(Array(CommandLine.arguments.dropFirst()))
     try args.validate()
     if args.flags.contains("help") { print(usageText()) } else { try run(args) }
+} catch let status as ExitStatus {
+    exit(status.code)
 } catch {
     FileHandle.standardError.write(Data(L("Fehler: \(error.localizedDescription)\n").utf8))
     exit(1)
