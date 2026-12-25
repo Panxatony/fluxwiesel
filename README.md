@@ -106,8 +106,8 @@ The current support state is as follows.
 - 🧪 means tested only against synthetic flux: the encoder's output is decoded again in the
   tests. Nobody has yet tried it on a physical disk.
 
-If a filesystem is listed, the app and `fluxwiesel-cli ls` can show and copy out the files; the app
-can also change FAT12 volumes.
+If a filesystem is listed, the app and `fluxwiesel-cli ls` can show and copy out the files, and
+the app can also change them.
 
 | Format | Description | Read? | Write? | Filesystem? |
 |:-------|:------------|:-----:|:------:|:------------|
@@ -167,11 +167,14 @@ which some Atari formatters leave behind, is ignored. Images use the extension `
   same way, map and files, without touching the drive; a flux file (`.scp`, `.flux`) opened there
   becomes the source, and its format is detected and decoded. "Schreiben" then writes the opened image,
   after asking; with no image open it asks for a file.
-- **Changing an image:** on FAT12 volumes (PC, Atari ST) files and folders can be added, by
-  dragging them in or with the buttons above the file list, and deleted; every step can be undone.
-  Names must fit the DOS 8.3 pattern. The result is saved with "Abbild sichern" or written to a
-  disk; the file that was opened is never changed by itself. AmigaDOS volumes are read-only so
-  far. Checked against macOS (`fsck_msdos`, mounting), not on a real PC or Atari.
+- **Changing an image:** on FAT12 (PC, Atari ST) and AmigaDOS (OFS/FFS) volumes files and folders
+  can be added, by dragging them in or with the buttons above the file list, and deleted; every
+  step can be undone. Names must fit the DOS 8.3 pattern, or on AmigaDOS 30 Latin-1 characters. The
+  result is saved with "Abbild sichern" or written to a disk; the file that was opened is never
+  changed by itself. Left alone are damaged volumes, Amiga disks whose bitmap is wrong, and those
+  with a directory cache or long file names. FAT12 was checked against macOS (`fsck_msdos`,
+  mounting), AmigaDOS with a checker of its own on changed copies of real disk images; neither has
+  been tried on a real PC, Atari or Amiga.
 - **Disk map:** as a strip, or as the two sides of a disk with cylinder 0 outermost; the switch
   is at the right of the legend.
 
@@ -195,7 +198,7 @@ disk that matters before doing anything else with it.
 - FluxEngine hardware is deliberately not supported, only Greaseweazle.
 - The remaining FluxEngine formats (Apple II, Macintosh GCR, Commodore, Brother, …).
 - More image formats (IMD, D64, D88, DiskCopy, …) and A2R/HFE.
-- More filesystems (CP/M, …) and writing files.
+- More filesystems (CP/M, …); renaming and moving files, formatting an empty image.
 - Write precompensation, hard-sectored disks.
 
 ## Origins and sources
@@ -214,8 +217,8 @@ translations of other people's work into Swift or follow other people's specific
 | KryoFlux stream format (reading only) | as implemented in FluxEngine | format by KryoFlux Products & Services Ltd. | – |
 
 Written for Fluxwiesel without a model are the format detection, verification, re-reading,
-measuring the rotation period from the flux, the AmigaDOS (OFS/FFS) and FAT12 readers (from the
-publicly documented on-disk formats), the firmware check, the user interface and the app icon.
+measuring the rotation period from the flux, reading and changing AmigaDOS (OFS/FFS) and FAT12
+volumes (from the publicly documented on-disk formats; for AmigaDOS Laurent Clévy's ADF format FAQ), the firmware check, the user interface and the app icon.
 
 SAMdisk's licence text is reproduced in [NOTICE.md](NOTICE.md). Names such as FluxEngine,
 Greaseweazle, KryoFlux, SuperCard Pro and Amiga belong to their respective owners and are used

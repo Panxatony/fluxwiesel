@@ -532,8 +532,16 @@ extension L10n {
             "There is not enough room on the volume",
         "Kein Dateisystem zum Ändern geöffnet":
             "No filesystem open to change",
-        "Ändern geht bisher nur bei FAT12 (PC, Atari ST)":
-            "Changing works only on FAT12 so far (PC, Atari ST)",
+        "AmigaDOS-Disketten mit Verzeichnis-Cache werden nicht verändert":
+            "AmigaDOS disks with a directory cache are not changed",
+        "AmigaDOS-Disketten mit langen Dateinamen werden nicht verändert":
+            "AmigaDOS disks with long file names are not changed",
+        "Die Belegungstabelle der Diskette stimmt nicht; sie wird deshalb nicht verändert":
+            "The disk's bitmap of used blocks is wrong; the disk is therefore left unchanged",
+        "%@ ist mit Links verbunden und wird deshalb nicht gelöscht":
+            "%@ is connected to links and is therefore not deleted",
+        "„%@“ passt nicht in einen AmigaDOS-Namen: höchstens 30 Zeichen aus dem westeuropäischen Zeichensatz, ohne Schrägstrich und Doppelpunkt":
+            "“%@” does not fit an AmigaDOS name: at most 30 characters of the Western European character set, without slash or colon",
         "Mit fehlerhaften Sektoren wird nichts geändert":
             "Nothing is changed while there are bad sectors",
         "Abbild":

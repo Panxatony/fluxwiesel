@@ -576,18 +576,18 @@ final class AppModel {
     // MARK: Changing the files
 
     /// The volume on show, if its files can be changed: the filesystem must
-    /// be one we can write, and no sector may be in doubt.
+    /// be one we can write and in order, and no sector may be in doubt.
     var editableVolume: (any EditableVolume)? {
         guard !isBusy, image != nil, !tracks.isEmpty, badSectors == 0 else { return nil }
-        return volume as? any EditableVolume
+        guard let volume = volume as? any EditableVolume, volume.changeObstacle == nil else { return nil }
+        return volume
     }
 
     /// Why the files cannot be changed, for a tooltip; nil if they can.
     var editingObstacle: String? {
-        if volume == nil { return L("Kein Dateisystem zum Ändern geöffnet") }
-        if !(volume is any EditableVolume) { return L("Ändern geht bisher nur bei FAT12 (PC, Atari ST)") }
+        guard let volume = volume as? any EditableVolume else { return L("Kein Dateisystem zum Ändern geöffnet") }
         if badSectors > 0 { return L("Mit fehlerhaften Sektoren wird nichts geändert") }
-        return nil
+        return volume.changeObstacle
     }
 
     /// The name the image on show goes by when it is written.
@@ -665,7 +665,9 @@ final class AppModel {
 
     func addDirectory(named name: String, to directory: FileEntry?) {
         if edit(L("Neuer Ordner"), { try $0.addingDirectory(named: name, modified: Date(), in: directory) }) {
-            info(L("Ordner \(name.uppercased()) angelegt."))
+            // The name as it is on the disk; DOS has upper case only.
+            let path = (directory.map { $0.path + "/" } ?? "") + name
+            info(L("Ordner \(volume?.entry(at: path)?.name ?? name) angelegt."))
         }
     }
 

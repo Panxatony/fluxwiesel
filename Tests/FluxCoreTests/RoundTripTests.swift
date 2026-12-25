@@ -670,6 +670,211 @@ func amigaFilesAreListedAndRead(ffs: Bool) throws {
     #expect(files[0].modified == DateComponents(calendar: Calendar(identifier: .gregorian), year: 1978, month: 1, day: 5001).date)
 }
 
+// MARK: - Changing an AmigaDOS volume
+
+/// An empty disk as "Format" leaves it; `flags` is the last byte of "DOS".
+private func blankAmigaDisk(flags: UInt8) -> [UInt8] {
+    var disk = AmigaDiskBuilder(ffs: flags & 1 != 0, name: "Leer")
+    disk.bytes[3] = flags
+    disk.put(880, 312, -1)  // bitmap valid
+    disk.put(880, 316, 881)
+    for block in 2..<1760 where block != 880 && block != 881 {
+        disk.bytes[881 * 512 + 4 + (block - 2) / 32 * 4 + 3 - (block - 2) % 32 / 8] |= 1 << ((block - 2) % 8)
+    }
+    disk.seal(880, at: 20)
+    disk.seal(881, at: 0)
+    return disk.bytes
+}
+
+extension AmigaDiskBuilder {
+    func get(_ block: Int, _ offset: Int) -> Int {
+        bytes[(block * 512 + offset)..<(block * 512 + offset + 4)].reduce(0) { $0 << 8 | Int($1) }
+    }
+
+    func sum(_ block: Int) -> Int { stride(from: 0, to: 512, by: 4).reduce(0) { $0 + get(block, $1) } & 0xffff_ffff }
+
+    mutating func seal(_ block: Int, at offset: Int) {
+        put(block, offset, 0)
+        put(block, offset, -sum(block))
+    }
+}
+
+/// What the Amiga would object to, looked for without the code under test:
+/// checksums, back pointers, hash slots, OFS data headers, and a bitmap that
+/// marks exactly the blocks in use.
+private func amigaProblems(_ bytes: [UInt8]) -> [String] {
+    var disk = AmigaDiskBuilder(ffs: bytes[3] & 1 != 0, name: "")
+    disk.bytes = bytes
+    var problems: [String] = []
+    var used: Set<Int> = [880, 881]
+    func check(_ condition: Bool, _ text: String) { if !condition { problems.append(text) } }
+    func use(_ block: Int) { check(block > 1 && block < 1760 && used.insert(block).inserted, "block \(block) used twice") }
+
+    func directory(_ parent: Int) {
+        for slot in 0..<72 {
+            var header = disk.get(parent, 24 + slot * 4)
+            while header != 0 {
+                use(header)
+                guard problems.isEmpty else { return }
+                check(disk.sum(header) == 0, "checksum of \(header)")
+                check(disk.get(header, 0) == 2 && disk.get(header, 4) == header, "header \(header)")
+                check(disk.get(header, 500) == parent, "parent of \(header)")
+                let length = Int(bytes[header * 512 + 432])
+                var hash = length
+                for char in bytes[(header * 512 + 433)..<(header * 512 + 433 + length)] {
+                    let accented = bytes[3] & 2 != 0 && char >= 224 && char != 247 && char != 255
+                    hash = (hash * 13 + Int((97...122).contains(char) || accented ? char - 32 : char)) & 0x7ff
+                }
+                check(hash % 72 == slot, "slot of \(header)")
+                if disk.get(header, 508) == 2 { directory(header) } else { file(header) }
+                header = disk.get(header, 496)
+            }
+        }
+    }
+    func file(_ header: Int) {
+        var data: [Int] = []
+        var list = header
+        while list != 0 {
+            let count = disk.get(list, 8)
+            for index in 0..<72 {
+                let block = disk.get(list, 308 - index * 4)
+                check((block != 0) == (index < count), "list \(list)")
+                if block != 0 { use(block); data.append(block) }
+            }
+            list = disk.get(list, 504)
+            guard list != 0 else { break }
+            use(list)
+            check(disk.get(list, 0) == 16 && disk.get(list, 4) == list && disk.get(list, 500) == header, "extension \(list)")
+            check(disk.get(list, 508) == 0xffff_fffd && disk.sum(list) == 0, "extension \(list)")
+        }
+        check(disk.get(header, 508) == 0xffff_fffd, "type of \(header)")
+        check(disk.get(header, 16) == data.first ?? 0, "first data block of \(header)")
+        let payload = disk.ffs ? 512 : 488
+        let size = disk.get(header, 324)
+        check(data.count == (size + payload - 1) / payload, "size of \(header)")
+        guard !disk.ffs else { return }
+        for (index, block) in data.enumerated() {
+            let expected = [8, header, index + 1, min(size - index * 488, 488), index + 1 < data.count ? data[index + 1] : 0]
+            check((0..<5).map { disk.get(block, $0 * 4) } == expected && disk.sum(block) == 0, "data block \(block)")
+        }
+    }
+    check(disk.sum(880) == 0 && disk.sum(881) == 0 && disk.get(880, 312) == 0xffff_ffff, "root or bitmap")
+    directory(880)
+    for block in 2..<1760 {
+        let free = disk.get(881, 4 + (block - 2) / 32 * 4) >> ((block - 2) % 32) & 1 == 1
+        check(free != used.contains(block), "bitmap at \(block)")
+    }
+    return problems
+}
+
+@Test(arguments: [0, 1, 2, 3] as [UInt8])
+func amigaFilesAndDirectoriesAreAddedAndDeleted(flags: UInt8) throws {
+    let blank = blankAmigaDisk(flags: flags)
+    let original = try #require(Filesystems.open(blank) as? any EditableVolume)
+    #expect(original.changeObstacle == nil)
+    let room = original.freeBytes
+    let date = try #require(
+        Calendar(identifier: .gregorian).date(
+            from: DateComponents(year: 2026, month: 7, day: 20, hour: 21, minute: 30, second: 15)))
+
+    // The sizes around which the number of blocks changes: a full data block,
+    // and a full list of 72.
+    let payload = flags & 1 != 0 ? 512 : 488
+    let sizes = [0, 1, payload, payload + 1, 72 * payload, 72 * payload + 1, 200 * payload + 7]
+    var volume = try original.addingDirectory(named: "Größe", modified: date, in: nil)
+    for size in sizes {
+        let folder = try #require(volume.entry(at: "Größe"))
+        volume = try volume.addingFile(
+            named: "Datei mit \(size)", data: pseudoRandomBytes(size, seed: UInt64(size)), modified: date, in: folder)
+    }
+    // Enough names for several to share a slot.
+    for index in 0..<100 { volume = try volume.addingFile(named: "n\(index)", data: [], modified: date, in: nil) }
+    #expect(amigaProblems(volume.bytes) == [])
+    #expect(volume.allFiles.count == 100 + sizes.count)
+    for size in sizes {
+        let file = try #require(volume.entry(at: "Größe/Datei mit \(size)"))
+        #expect(try volume.contents(of: file) == pseudoRandomBytes(size, seed: UInt64(size)))
+        #expect(file.modified == date)
+    }
+
+    // Every third name goes, from the heads, middles and ends of the chains.
+    for index in stride(from: 0, to: 100, by: 3) {
+        volume = try volume.deleting(try #require(volume.entry(at: "n\(index)")))
+    }
+    #expect(amigaProblems(volume.bytes) == [])
+    #expect(volume.entries.count == 1 + 66)
+    for entry in volume.entries { volume = try volume.deleting(entry) }
+    #expect(amigaProblems(volume.bytes) == [])
+    #expect(volume.entries.isEmpty)
+    #expect(volume.freeBytes == room)
+    // The volume we started from has not changed.
+    #expect(original.bytes == blank)
+}
+
+@Test(arguments: [0, 1] as [UInt8])
+func amigaDisksFillUpToTheLastBlock(flags: UInt8) throws {
+    let volume = try #require(Filesystems.open(blankAmigaDisk(flags: flags)) as? any EditableVolume)
+    let date = Date(timeIntervalSince1970: 1_000_000_000)
+    let data = pseudoRandomBytes(volume.freeBytes, seed: 3)
+    #expect(throws: FluxError.self) { try volume.addingFile(named: "Voll", data: data + [0], modified: date, in: nil) }
+    let full = try volume.addingFile(named: "Voll", data: data, modified: date, in: nil)
+    #expect(full.freeBytes == 0)
+    #expect(amigaProblems(full.bytes) == [])
+    #expect(try full.contents(of: full.entries[0]) == data)
+}
+
+@Test func amigaNamesAreChecked() throws {
+    let date = Date(timeIntervalSince1970: 1_000_000_000)
+    func disk(_ flags: UInt8) throws -> any EditableVolume {
+        try #require(Filesystems.open(blankAmigaDisk(flags: flags)) as? any EditableVolume)
+    }
+    let old = try disk(0)
+    for name in ["", "a/b", "a:b", "Preis in €", "Zeile\n", String(repeating: "x", count: 31)] {
+        #expect(throws: FluxError.self, "\(name)") { try old.addingFile(named: name, data: [], modified: date, in: nil) }
+    }
+    _ = try old.addingFile(named: String(repeating: "x", count: 30), data: [], modified: date, in: nil)
+    // The Mac takes accented letters apart; the Amiga has one byte for them.
+    let umlaut = try old.addingFile(named: "a\u{308}", data: [], modified: date, in: nil)
+    #expect(umlaut.entries[0].name.unicodeScalars.map(\.value) == [0xe4])
+    #expect(throws: FluxError.self) {
+        try old.addingFile(named: "Test", data: [], modified: date, in: nil)
+            .addingDirectory(named: "tEST", modified: date, in: nil)
+    }
+    // Only the international mode knows that ä and Ä are the same letter.
+    let both = try umlaut.addingFile(named: "Ä", data: [1], modified: date, in: nil)
+    #expect(both.entry(at: "Ä")?.size == 1 && both.entry(at: "ä")?.size == 0)
+    let international = try disk(2).addingFile(named: "ä", data: [], modified: date, in: nil)
+    #expect(throws: FluxError.self) { try international.addingFile(named: "Ä", data: [], modified: date, in: nil) }
+}
+
+@Test func amigaDisksInDoubtAreLeftAlone() throws {
+    func volume(_ change: (inout AmigaDiskBuilder) -> Void) throws -> any EditableVolume {
+        let date = Date(timeIntervalSince1970: 1_000_000_000)
+        let blank = try #require(Filesystems.open(blankAmigaDisk(flags: 1)) as? any EditableVolume)
+        var disk = AmigaDiskBuilder(ffs: true, name: "")
+        disk.bytes = try blank.addingFile(named: "a", data: [1], modified: date, in: nil).bytes  // blocks 882, 883
+        change(&disk)
+        return try #require(Filesystems.open(disk.bytes) as? any EditableVolume)
+    }
+    #expect(try volume { _ in }.changeObstacle == nil)
+    // Directory cache, long names.
+    #expect(try volume { $0.bytes[3] = 5 }.changeObstacle != nil)
+    #expect(try volume { $0.bytes[3] = 7 }.changeObstacle != nil)
+    // Not validated; a block in use marked free; a bad checksum in a header.
+    #expect(try volume { $0.put(880, 312, 0); $0.seal(880, at: 20) }.changeObstacle != nil)
+    let used = try volume { $0.put(881, 4 + 27 * 4, -1); $0.seal(881, at: 0) }
+    #expect(used.changeObstacle != nil)
+    #expect(throws: FluxError.self) { try used.deleting(used.entries[0]) }
+    #expect(try volume { $0.put(882, 320, 1) }.changeObstacle != nil)
+    // Blocks marked used that belong to no file are no obstacle.
+    #expect(try volume { $0.put(881, 4, 0); $0.seal(881, at: 0) }.changeObstacle == nil)
+    // A file with a hard link to it stays; so does an entry that is gone.
+    let linked = try volume { $0.put(882, 472, 900); $0.seal(882, at: 20) }
+    #expect(throws: FluxError.self) { try linked.deleting(linked.entries[0]) }
+    let plain = try volume { _ in }
+    #expect(throws: FluxError.self) { try plain.deleting(plain.entries[0]).deleting(plain.entries[0]) }
+}
+
 /// A 720 kB FAT12 disk with a file, a directory, and a long file name.
 private func makeFATDisk(file: [UInt8], nested: [UInt8]) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: 1440 * 512)

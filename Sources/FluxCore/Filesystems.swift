@@ -41,7 +41,12 @@ extension DiskVolume {
         var level = entries
         var found: FileEntry?
         for part in path.split(separator: "/") {
-            guard let next = level.first(where: { $0.name.caseInsensitiveCompare(part) == .orderedSame }) else { return nil }
+            // An exact match first: an Amiga disk that isn't "international"
+            // tells ä from Ä.
+            guard
+                let next = level.first(where: { $0.name == part })
+                    ?? level.first(where: { $0.name.caseInsensitiveCompare(part) == .orderedSame })
+            else { return nil }
             found = next
             level = next.children ?? []
         }
@@ -57,6 +62,8 @@ public protocol EditableVolume: DiskVolume {
     var bytes: [UInt8] { get }
     /// Room left for file data.
     var freeBytes: Int { get }
+    /// Why this particular volume can't be changed; nil if it can.
+    var changeObstacle: String? { get }
     /// `directory` is where the new entry goes; nil is the root.
     func addingFile(named name: String, data: [UInt8], modified: Date, in directory: FileEntry?) throws -> Self
     func addingDirectory(named name: String, modified: Date, in directory: FileEntry?) throws -> Self
@@ -154,8 +161,9 @@ public struct AmigaVolume: DiskVolume {
     public private(set) var name = ""
     public private(set) var entries: [FileEntry] = []
     public private(set) var warnings: [String] = []
-    private let bytes: [UInt8]
+    public let bytes: [UInt8]
     private let isFFS: Bool
+    private var obstacle: Obstacle?
     private var blockCount: Int { bytes.count / Self.blockSize }
 
     public init?(_ bytes: [UInt8]) {
@@ -172,6 +180,7 @@ public struct AmigaVolume: DiskVolume {
 
         var visited: Set<Int> = [rootBlock]
         entries = directory(root, path: "", visited: &visited, depth: 0)
+        obstacle = findObstacle()
     }
 
     private func block(_ number: Int) -> [UInt8]? {
@@ -276,6 +285,409 @@ public struct AmigaVolume: DiskVolume {
             header = extensionBlock
         }
         return data
+    }
+}
+
+// MARK: - AmigaDOS, changing
+
+extension AmigaVolume: EditableVolume {
+    /// Kept as a case, not as text, so that the text follows the language.
+    private enum Obstacle {
+        case directoryCache, longNames, damaged, bitmap
+    }
+
+    public var changeObstacle: String? {
+        switch obstacle {
+        case nil: nil
+        case .directoryCache: L("AmigaDOS-Disketten mit Verzeichnis-Cache werden nicht verändert")
+        case .longNames: L("AmigaDOS-Disketten mit langen Dateinamen werden nicht verändert")
+        case .damaged: L("Das Dateisystem ist beschädigt und wird deshalb nicht verändert")
+        case .bitmap: L("Die Belegungstabelle der Diskette stimmt nicht; sie wird deshalb nicht verändert")
+        }
+    }
+
+    /// The largest file that still fits. Every 72 data blocks need one more
+    /// block that lists them; for the first 72 that is the file header.
+    public var freeBytes: Int {
+        guard obstacle == nil else { return 0 }
+        let editor = Editor(volume: self)
+        let free = (2..<blockCount).count { editor.isFree($0) }
+        return (free - (free + Self.tableSize) / (Self.tableSize + 1)) * editor.payload
+    }
+
+    /// AmigaDOS trusts the bitmap when it allocates, and so does the editor.
+    /// It must therefore be right first: a block in use but marked free would
+    /// be overwritten. The reverse, blocks marked used that belong to no file,
+    /// is left alone; some disks keep data there on purpose.
+    private func findObstacle() -> Obstacle? {
+        if bytes[3] & 4 != 0 { return bytes[3] & 2 != 0 ? .longNames : .directoryCache }
+        guard warnings.isEmpty else { return .damaged }
+        let editor = Editor(volume: self)
+        guard editor.isSealed(editor.root) else { return .damaged }
+
+        var used: Set<Int> = [editor.root]
+        guard editor.long(editor.root, 312) == 0xffff_ffff,
+            editor.bitmap.allSatisfy({ (2..<blockCount).contains($0) && used.insert($0).inserted && editor.isSealed($0) })
+        else { return .bitmap }
+        do {
+            for entry in try editor.headers(in: editor.root) { try editor.collect(entry, into: &used) }
+        } catch {
+            return .damaged
+        }
+        return used.contains(where: editor.isFree) ? .bitmap : nil
+    }
+
+    public func addingFile(
+        named name: String, data: [UInt8], modified: Date, in directory: FileEntry?
+    ) throws -> AmigaVolume {
+        try changed { editor in
+            let parent = try header(of: directory)
+            let name = try editor.newName(name, in: parent)
+            let header = try editor.store(data)
+            editor.finish(header, type: -3, name: name, date: modified, in: parent)
+        }
+    }
+
+    public func addingDirectory(named name: String, modified: Date, in directory: FileEntry?) throws -> AmigaVolume {
+        try changed { editor in
+            let parent = try header(of: directory)
+            let name = try editor.newName(name, in: parent)
+            let header = try editor.allocate(1)[0]
+            editor.finish(header, type: 2, name: name, date: modified, in: parent)
+        }
+    }
+
+    public func deleting(_ entry: FileEntry) throws -> AmigaVolume {
+        try changed { editor in
+            guard let current = self.entry(at: entry.path), current.locator == entry.locator else {
+                throw FluxError(L("\(entry.path) wurde auf dem Datenträger nicht gefunden"))
+            }
+            // A hard link elsewhere would be left pointing at free blocks.
+            guard try !editor.involvesLinks(entry.locator) else {
+                throw FluxError(L("\(entry.path) ist mit Links verbunden und wird deshalb nicht gelöscht"))
+            }
+            var blocks: Set<Int> = []
+            try editor.collect(entry.locator, into: &blocks)
+            try editor.unlink(entry.locator)
+            blocks.forEach { editor.setFree($0, true) }
+        }
+    }
+
+    /// The header block of a directory as it is on this volume now.
+    private func header(of directory: FileEntry?) throws -> Int {
+        guard let directory else { return blockCount / 2 }
+        guard directory.isDirectory else { throw FluxError(L("\(directory.name) ist kein Verzeichnis")) }
+        guard let current = entry(at: directory.path), current.locator == directory.locator else {
+            throw FluxError(L("\(directory.path) wurde auf dem Datenträger nicht gefunden"))
+        }
+        return current.locator
+    }
+
+    /// Applies a change to a copy of the image and reads the result afresh,
+    /// so that what comes back is what a reader will see.
+    private func changed(_ change: (inout Editor) throws -> Void) throws -> AmigaVolume {
+        if let changeObstacle { throw FluxError(changeObstacle) }
+        var editor = Editor(volume: self)
+        try change(&editor)
+        editor.bitmap.forEach { editor.seal($0) }
+        guard let result = AmigaVolume(editor.bytes), result.obstacle == nil else {
+            throw FluxError(L("Die Änderung hätte das Dateisystem unlesbar gemacht"))
+        }
+        return result
+    }
+
+    /// Works on a copy of the image. Layout after Laurent Clévy's "The .ADF
+    /// (Amiga Disk File) format FAQ".
+    private struct Editor {
+        let isFFS: Bool
+        let isInternational: Bool
+        let blockCount: Int
+        let root: Int
+        /// The blocks that say which blocks are free.
+        let bitmap: [Int]
+        var bytes: [UInt8]
+
+        /// Blocks one bitmap block accounts for: all but its checksum.
+        private static let bitsPerBlock = 127 * 32
+
+        /// File data in one block; OFS keeps a header in each.
+        var payload: Int { isFFS ? blockSize : blockSize - 24 }
+
+        init(volume: AmigaVolume) {
+            bytes = volume.bytes
+            isFFS = volume.isFFS
+            isInternational = volume.bytes[3] & 2 != 0
+            blockCount = volume.blockCount
+            root = volume.blockCount / 2
+            // The root block has room for 25, far more than a floppy needs.
+            let needed = min((volume.blockCount - 2 + Self.bitsPerBlock - 1) / Self.bitsPerBlock, 25)
+            let start = volume.blockCount / 2 * blockSize + 316
+            bitmap = (0..<needed).map { be32(volume.bytes, start + $0 * 4) }
+        }
+
+        // MARK: Blocks
+
+        func long(_ block: Int, _ offset: Int) -> Int { be32(bytes, block * blockSize + offset) }
+
+        mutating func setLong(_ block: Int, _ offset: Int, _ value: Int) {
+            for byte in 0..<4 {
+                bytes[block * blockSize + offset + byte] = UInt8(truncatingIfNeeded: value >> (24 - 8 * byte))
+            }
+        }
+
+        /// The 128 words of a block with a checksum add up to zero.
+        private func sum(_ block: Int) -> UInt32 {
+            stride(from: 0, to: blockSize, by: 4).reduce(0) { $0 &+ UInt32(long(block, $1)) }
+        }
+
+        func isSealed(_ block: Int) -> Bool { sum(block) == 0 }
+
+        /// Sets the checksum, which bitmap blocks keep in another place.
+        mutating func seal(_ block: Int) {
+            let offset = bitmap.contains(block) ? 0 : 20
+            setLong(block, offset, 0)
+            setLong(block, offset, Int(0 &- sum(block)))
+        }
+
+        private func bit(_ block: Int) -> (block: Int, offset: Int, mask: Int) {
+            // Counting starts after the two boot blocks.
+            let (page, index) = (block - 2).quotientAndRemainder(dividingBy: Self.bitsPerBlock)
+            return (bitmap[page], 4 + index / 32 * 4, 1 << (index % 32))
+        }
+
+        func isFree(_ block: Int) -> Bool {
+            let bit = bit(block)
+            return long(bit.block, bit.offset) & bit.mask != 0
+        }
+
+        mutating func setFree(_ block: Int, _ free: Bool) {
+            let bit = bit(block)
+            let old = long(bit.block, bit.offset)
+            setLong(bit.block, bit.offset, free ? old | bit.mask : old & ~bit.mask)
+        }
+
+        /// Takes free blocks, emptied. Like AmigaDOS it begins behind the root
+        /// block, in the middle of the disk, to keep the head's ways short.
+        mutating func allocate(_ count: Int) throws -> [Int] {
+            let free = (Array((root + 1)..<blockCount) + Array(2..<root)).filter(isFree)
+            let blocks = Array(free.prefix(count))
+            guard blocks.count == count else {
+                throw FluxError(L("Auf dem Datenträger ist nicht genug Platz"))
+            }
+            for block in blocks {
+                setFree(block, false)
+                bytes.replaceSubrange(
+                    (block * blockSize)..<((block + 1) * blockSize), with: repeatElement(0, count: blockSize))
+            }
+            return blocks
+        }
+
+        // MARK: Reading the structure
+
+        private func damaged(_ block: Int) -> FluxError {
+            FluxError(L("Beschädigter Verzeichniseintrag in Block \(block)"))
+        }
+
+        /// Signed, because files count below zero and directories above.
+        private func type(_ header: Int) -> Int { Int(Int32(truncatingIfNeeded: long(header, 508))) }
+
+        /// The headers of all entries of a directory, links included.
+        func headers(in directory: Int) throws -> [Int] {
+            var found: [Int] = []
+            for slot in 0..<tableSize {
+                var header = long(directory, 24 + slot * 4)
+                while header != 0 {
+                    guard (2..<blockCount).contains(header), found.count < blockCount, long(header, 0) == 2,
+                        long(header, 4) == header, long(header, 500) == directory, isSealed(header)
+                    else { throw damaged(header) }
+                    found.append(header)
+                    header = long(header, 496)
+                }
+            }
+            return found
+        }
+
+        /// Adds every block an entry occupies, for a directory with all that
+        /// is in it. A block met twice means that something is wrong.
+        func collect(_ header: Int, into blocks: inout Set<Int>) throws {
+            func add(_ block: Int) throws {
+                guard (2..<blockCount).contains(block), blocks.insert(block).inserted else { throw damaged(header) }
+            }
+            try add(header)
+            switch type(header) {
+            case 2:
+                for entry in try headers(in: header) { try collect(entry, into: &blocks) }
+            case -3:
+                var list = header
+                while true {
+                    let listed = long(list, 8)
+                    guard listed <= tableSize else { throw damaged(header) }
+                    for index in 0..<listed { try add(long(list, 308 - index * 4)) }
+                    list = long(list, 504)
+                    if list == 0 { break }
+                    try add(list)
+                    guard long(list, 0) == 16, isSealed(list) else { throw damaged(header) }
+                }
+            case 3, 4, -4:
+                break  // links have no blocks of their own
+            default:
+                throw damaged(header)
+            }
+        }
+
+        /// Whether an entry, or one below it, is a link or has links to it.
+        func involvesLinks(_ header: Int) throws -> Bool {
+            if [3, 4, -4].contains(type(header)) || long(header, 472) != 0 { return true }
+            return try type(header) == 2 && headers(in: header).contains { try involvesLinks($0) }
+        }
+
+        // MARK: Names
+
+        /// Upper case as the filesystem sees it. The accented letters were
+        /// left out until the "international" mode came along.
+        private func folded(_ name: [UInt8]) -> [UInt8] {
+            name.map { char in
+                let isLower = (0x61...0x7a).contains(char)
+                    || isInternational && (0xe0...0xfe).contains(char) && char != 0xf7
+                return isLower ? char - 32 : char
+            }
+        }
+
+        private func name(of header: Int) -> [UInt8] {
+            let start = header * blockSize + 432
+            return Array(bytes[(start + 1)..<(start + 1 + min(Int(bytes[start]), 30))])
+        }
+
+        /// Checks a new name and returns it in Latin-1.
+        func newName(_ name: String, in directory: Int) throws -> [UInt8] {
+            // The Mac hands out ä as a and two dots.
+            let scalars = name.precomposedStringWithCanonicalMapping.unicodeScalars
+            let isPrintable = scalars.allSatisfy { (0x20...0x7e).contains($0.value) || (0xa0...0xff).contains($0.value) }
+            guard (1...30).contains(scalars.count), isPrintable, !scalars.contains("/"), !scalars.contains(":") else {
+                throw FluxError(
+                    L("„\(name)“ passt nicht in einen AmigaDOS-Namen: höchstens 30 Zeichen aus dem westeuropäischen Zeichensatz, ohne Schrägstrich und Doppelpunkt"))
+            }
+            let latin = scalars.map { UInt8($0.value) }
+            guard try !headers(in: directory).contains(where: { folded(self.name(of: $0)) == folded(latin) }) else {
+                throw FluxError(L("„\(name)“ gibt es dort schon"))
+            }
+            return latin
+        }
+
+        /// Where in the hash table of a directory a name belongs.
+        private func slot(for name: [UInt8]) -> Int {
+            folded(name).reduce(name.count) { ($0 * 13 + Int($1)) & 0x7ff } % tableSize
+        }
+
+        // MARK: Writing the structure
+
+        /// Writes a file's data and the blocks that list it; returns the
+        /// header, which `finish` completes.
+        mutating func store(_ data: [UInt8]) throws -> Int {
+            let pieces = (data.count + payload - 1) / payload
+            let lists = max((pieces + tableSize - 1) / tableSize, 1)
+            let blocks = try allocate(pieces + lists)
+            let header = blocks[0]
+            // Each list block is followed by the data blocks it names.
+            let dataBlocks = blocks.indices.filter { $0 % (tableSize + 1) != 0 }.map { blocks[$0] }
+
+            for (piece, block) in dataBlocks.enumerated() {
+                let content = data[(piece * payload)..<min((piece + 1) * payload, data.count)]
+                let start = block * blockSize + blockSize - payload
+                bytes.replaceSubrange(start..<(start + content.count), with: content)
+                guard !isFFS else { continue }
+                setLong(block, 0, 8)
+                setLong(block, 4, header)
+                setLong(block, 8, piece + 1)
+                setLong(block, 12, content.count)
+                setLong(block, 16, piece + 1 < pieces ? dataBlocks[piece + 1] : 0)
+                seal(block)
+            }
+            for list in 0..<lists {
+                let block = blocks[list * (tableSize + 1)]
+                let listed = min(pieces - list * tableSize, tableSize)
+                for index in 0..<listed {
+                    setLong(block, 308 - index * 4, dataBlocks[list * tableSize + index])
+                }
+                setLong(block, 8, listed)
+                if list + 1 < lists { setLong(block, 504, blocks[(list + 1) * (tableSize + 1)]) }
+                guard list > 0 else { continue }
+                setLong(block, 0, 16)
+                setLong(block, 4, block)
+                setLong(block, 500, header)
+                setLong(block, 508, -3)
+                seal(block)
+            }
+            setLong(header, 16, dataBlocks.first ?? 0)
+            setLong(header, 324, data.count)
+            return header
+        }
+
+        /// Completes a header and enters it into its directory.
+        mutating func finish(_ header: Int, type: Int, name: [UInt8], date: Date, in directory: Int) {
+            setLong(header, 0, 2)
+            setLong(header, 4, header)
+            setDate(header, 420, date)
+            let start = header * blockSize + 432
+            bytes[start] = UInt8(name.count)
+            bytes.replaceSubrange((start + 1)..<(start + 1 + name.count), with: name)
+            setLong(header, 500, directory)
+            setLong(header, 508, type)
+
+            // Names that share a slot form a chain, in the order of their blocks.
+            var before = (block: directory, offset: 24 + slot(for: name) * 4)
+            var next = long(before.block, before.offset)
+            while next != 0, next < header {
+                before = (next, 496)
+                next = long(next, 496)
+            }
+            setLong(header, 496, next)
+            seal(header)
+            setLong(before.block, before.offset, header)
+            seal(before.block)
+            touch(directory)
+        }
+
+        /// Takes a header out of its directory; what pointed to it now points
+        /// to the one behind it.
+        mutating func unlink(_ header: Int) throws {
+            let directory = long(header, 500)
+            for slot in 0..<tableSize {
+                var before = (block: directory, offset: 24 + slot * 4)
+                while long(before.block, before.offset) != 0 {
+                    let current = long(before.block, before.offset)
+                    if current == header {
+                        setLong(before.block, before.offset, long(header, 496))
+                        seal(before.block)
+                        touch(directory)
+                        return
+                    }
+                    before = (current, 496)
+                }
+            }
+            throw damaged(header)
+        }
+
+        /// Dates a directory, and the volume with it, as changed now.
+        private mutating func touch(_ directory: Int) {
+            let now = Date()
+            setDate(directory, 420, now)
+            seal(directory)
+            setDate(root, 472, now)
+            seal(root)
+        }
+
+        /// The reverse of `AmigaVolume.date`; local time, from 1978 on.
+        private mutating func setDate(_ block: Int, _ offset: Int, _ date: Date) {
+            let calendar = Calendar(identifier: .gregorian)
+            let epoch = calendar.date(from: DateComponents(year: 1978, month: 1, day: 1)) ?? date
+            let date = max(date, epoch)
+            let days = calendar.dateComponents([.day], from: epoch, to: calendar.startOfDay(for: date)).day ?? 0
+            let time = calendar.dateComponents([.hour, .minute, .second], from: date)
+            setLong(block, offset, days)
+            setLong(block, offset + 4, (time.hour ?? 0) * 60 + (time.minute ?? 0))
+            setLong(block, offset + 8, (time.second ?? 0) * 50)
+        }
     }
 }
 
@@ -459,6 +871,12 @@ public struct FATVolume: DiskVolume {
 // MARK: - FAT12, changing
 
 extension FATVolume: EditableVolume {
+    /// Allocating on top of a damaged structure could destroy what is still
+    /// readable.
+    public var changeObstacle: String? {
+        warnings.isEmpty ? nil : L("Das Dateisystem ist beschädigt und wird deshalb nicht verändert")
+    }
+
     public var freeBytes: Int {
         (2..<(clusterCount + 2)).count { nextCluster($0) == 0 } * clusterSize
     }
@@ -526,11 +944,7 @@ extension FATVolume: EditableVolume {
     /// Applies a change to a copy of the image and reads the result afresh,
     /// so that what comes back is what a reader will see.
     private func changed(_ change: (inout Editor) throws -> Void) throws -> FATVolume {
-        // Allocating on top of a damaged structure could destroy what is
-        // still readable.
-        guard warnings.isEmpty else {
-            throw FluxError(L("Das Dateisystem ist beschädigt und wird deshalb nicht verändert"))
-        }
+        if let changeObstacle { throw FluxError(changeObstacle) }
         var editor = Editor(volume: self, bytes: bytes)
         try change(&editor)
         guard let result = FATVolume(editor.bytes) else {

@@ -198,6 +198,39 @@ func everythingFitsTheSmallestWindow(round: Bool) async throws {
     #expect(!model.canRedo)
 }
 
+@Test @MainActor func amigaDisksAreChangedToo() throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).adf")
+    defer { try? FileManager.default.removeItem(at: url) }
+    // An empty OFS disk: root block 880, bitmap in 881 with all else free.
+    var words = [UInt32](repeating: 0, count: 1760 * 128)
+    words[0] = 0x444f_5300
+    let root = 880 * 128
+    let bitmap = 881 * 128
+    for (index, value) in [(0, 2), (3, 72), (78, .max), (79, 881), (127, 1)] as [(Int, UInt32)] { words[root + index] = value }
+    for block in 2..<1760 where block != 880 && block != 881 { words[bitmap + 1 + (block - 2) / 32] |= 1 << ((block - 2) % 32) }
+    words[root + 5] = 0 &- words[root..<(root + 128)].reduce(0, &+)
+    words[bitmap] = 0 &- words[bitmap..<(bitmap + 128)].reduce(0, &+)
+    func write() throws { try Data(words.flatMap { word in (0..<4).map { UInt8(word >> (24 - 8 * $0) & 0xff) } }).write(to: url) }
+    try write()
+
+    let model = AppModel(findsDevices: false)
+    model.openImage(url)
+    #expect(model.editingObstacle == nil)
+    model.addDirectory(named: "Tools", to: nil)
+    // Unlike DOS, the Amiga keeps lower case.
+    #expect(model.volume?.entries.map(\.name) == ["Tools"])
+    #expect(model.isModified)
+    model.undoEdit()
+    #expect(model.volume?.entries.isEmpty == true)
+
+    // With a wrong bitmap nothing is offered, and the reason is given.
+    words[bitmap] += 1
+    try write()
+    model.openImage(url)
+    #expect(model.volume != nil && model.editableVolume == nil)
+    #expect(model.editingObstacle != nil)
+}
+
 @Test @MainActor func failuresSayWhatDidNotWork() async throws {
     let model = AppModel(findsDevices: false)
     model.run("write", failure: "Writing Failed") { _ in throw FluxError("No index") }
