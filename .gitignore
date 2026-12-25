@@ -12,3 +12,6 @@ DerivedData/
 *.adf
 *.img
 *.raw
+*.st
+*.ST
+/disk-images/
