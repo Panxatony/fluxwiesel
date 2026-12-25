@@ -95,9 +95,18 @@ final class AppModel {
     /// The image file on show, if the disk shown was opened from a file
     /// rather than read. "Write" then writes this file.
     var openedImage: URL?
+    /// An image to go back to, and the name of the change it undoes or redoes.
+    struct EditState {
+        var bytes: [UInt8]
+        var change: String
+    }
     /// Images before each change to the files, newest last, for undo. Empty
     /// means the image on show is as it was opened, read or last saved.
-    private(set) var undoStates: [[UInt8]] = []
+    private(set) var undoStates: [EditState] = []
+    /// Images after each change that was undone, for redo.
+    private(set) var redoStates: [EditState] = []
+    var canUndo: Bool { !isBusy && !undoStates.isEmpty }
+    var canRedo: Bool { !isBusy && !redoStates.isEmpty }
     var isModified: Bool { !undoStates.isEmpty }
     var showsFiles = false
     var shownFormat = DiskFormat.all[0]
@@ -110,6 +119,8 @@ final class AppModel {
     var activity = ""
     var progress = 0.0
     var errorMessage: String?
+    /// What didn't work, as the title of the alert with the message.
+    private(set) var errorTitle = ""
 
     private var worker: Task<Outcome, Error>?
     /// The firmware query that may hold the serial port at the moment.
@@ -182,7 +193,8 @@ final class AppModel {
 
     func info(_ text: String) { log.append(LogEntry(level: .info, text: text)) }
 
-    func fail(_ text: String) {
+    func fail(_ text: String, title: String) {
+        errorTitle = title
         log.append(LogEntry(level: .error, text: text))
         errorMessage = text
     }
@@ -195,7 +207,7 @@ final class AppModel {
     /// in order.
     /// `then` runs after the operation if it succeeded, to chain another.
     func run(
-        _ title: String, use: EventUse = .show, then: (@MainActor () -> Void)? = nil,
+        _ title: String, failure: String, use: EventUse = .show, then: (@MainActor () -> Void)? = nil,
         _ body: @escaping @Sendable (OperationMonitor) throws -> Outcome
     ) {
         guard !isBusy else { return }
@@ -236,11 +248,11 @@ final class AppModel {
                         if !others.isEmpty { info(L("Ebenfalls passend: \(others.joined(separator: ", "))")) }
                         succeeded = true
                     } else {
-                        fail(L("Kein bekanntes Format passt zu dieser Diskette."))
+                        fail(L("Kein bekanntes Format passt zu dieser Diskette."), title: failure)
                     }
                 case .written(let result):
-                    if let failure = result.failureDescription {
-                        fail(failure)
+                    if let reason = result.failureDescription {
+                        fail(reason, title: failure)
                     } else {
                         info(L("Schreiben abgeschlossen."))
                         succeeded = true
@@ -249,7 +261,7 @@ final class AppModel {
             } catch is CancellationError {
                 info(L("Abgebrochen."))
             } catch {
-                fail(error.localizedDescription)
+                fail(error.localizedDescription, title: failure)
             }
             // A re-read that was stopped has still recovered something.
             if use == .merge, !succeeded { openVolume() }
@@ -284,6 +296,7 @@ final class AppModel {
         lastRead = nil
         openedImage = nil
         undoStates = []
+        redoStates = []
         selection = nil
         selectedSector = nil
         shownFormat = format
@@ -303,13 +316,16 @@ final class AppModel {
 
     /// Tries every known format on the first tracks and selects the best fit.
     func detectFormat(then: (@MainActor () -> Void)? = nil) {
-        guard let endpoint else { return fail(L("Bitte zuerst ein Gerät oder eine Flux-Datei auswählen.")) }
+        guard let endpoint else { return fail(L("Bitte zuerst ein Gerät oder eine Flux-Datei auswählen."), title: L("Keine Quelle gewählt")) }
         let drive = drive
         // The disk in the drive need not be the one on show, so its flux must
         // not get mixed in. With nothing on show there is only this disk.
         let showsDisk = image != nil || !tracks.isEmpty
         if !showsDisk { flux = [:] }
-        run(L("Erkenne Format von \(endpoint.label) …"), use: showsDisk ? .ignore : .show, then: then) { monitor in
+        run(
+            L("Erkenne Format von \(endpoint.label) …"), failure: L("Format nicht erkannt"),
+            use: showsDisk ? .ignore : .show, then: then
+        ) { monitor in
             let source = try Self.openSource(endpoint, drive: drive, monitor: monitor)
             defer { source.close() }
             return .detected(
@@ -319,14 +335,14 @@ final class AppModel {
 
     /// Reads the selected drive or flux file and decodes it.
     func readDisk() {
-        guard let endpoint else { return fail(L("Bitte zuerst ein Gerät oder eine Flux-Datei auswählen.")) }
+        guard let endpoint else { return fail(L("Bitte zuerst ein Gerät oder eine Flux-Datei auswählen."), title: L("Keine Quelle gewählt")) }
         let format = format
         let drive = archiveQuality ? drive.forArchive : drive
         var settings = DecoderSettings()
         settings.retries = retries
         reset(for: format)
 
-        run(L("Lese \(format.name) von \(endpoint.label) …")) { [settings] monitor in
+        run(L("Lese \(format.name) von \(endpoint.label) …"), failure: L("Lesen fehlgeschlagen")) { [settings] monitor in
             let source = try Self.openSource(endpoint, drive: drive, monitor: monitor)
             defer { source.close() }
             return .read(
@@ -346,7 +362,10 @@ final class AppModel {
         var settings = DecoderSettings()
         settings.retries = retries
 
-        run(L("Lese fehlerhafte Spuren von \(endpoint.label) nach …"), use: .merge) { [settings] monitor in
+        run(
+            L("Lese fehlerhafte Spuren von \(endpoint.label) nach …"), failure: L("Nachlesen fehlgeschlagen"),
+            use: .merge
+        ) { [settings] monitor in
             let source = try Self.openSource(endpoint, drive: drive, monitor: monitor)
             defer { source.close() }
             return .read(
@@ -363,7 +382,8 @@ final class AppModel {
         guard let guess = DiskFormat.guess(fileSize: size, fileExtension: url.pathExtension, preferred: format)
         else {
             fail(
-                L("\(url.lastPathComponent) (\(size) Bytes) passt zu keinem bekannten Format. Erwartet wird ein rohes Sektorabbild, z. B. 901120 Bytes für eine Amiga-Diskette."))
+                L("\(url.lastPathComponent) (\(size) Bytes) passt zu keinem bekannten Format. Erwartet wird ein rohes Sektorabbild, z. B. 901120 Bytes für eine Amiga-Diskette."),
+                title: L("Format nicht erkannt"))
             return nil
         }
         if guess.id != formatID {
@@ -397,7 +417,7 @@ final class AppModel {
             info(L("Abbild geöffnet: \(url.lastPathComponent) (\(format.name), \(format.layout.totalBytes / 1024) kB)"))
             openVolume()
         } catch {
-            fail(error.localizedDescription)
+            fail(error.localizedDescription, title: L("Abbild nicht geöffnet"))
         }
     }
 
@@ -423,7 +443,10 @@ final class AppModel {
             reset(for: format)
         }
 
-        run(L("Schreibe \(source.name) als \(format.name) nach \(destination.label) …")) { [settings] monitor in
+        run(
+            L("Schreibe \(source.name) als \(format.name) nach \(destination.label) …"),
+            failure: L("Schreiben fehlgeschlagen")
+        ) { [settings] monitor in
             let image =
                 switch source {
                 case .file(let url): try ImageFiles.readComplete(url, format: format)
@@ -454,7 +477,7 @@ final class AppModel {
     func measureSpeed() {
         guard case .device(let info) = endpoint else { return }
         let drive = drive
-        run(L("Messe Umdrehungszeit …")) { _ in
+        run(L("Messe Umdrehungszeit …"), failure: L("Messen fehlgeschlagen")) { _ in
             let hardware = try HardwareFlux(info, settings: drive)
             defer { hardware.close() }
             let period = try hardware.measureRotation()
@@ -467,7 +490,7 @@ final class AppModel {
     /// unknown or deliberately odd.
     func rawRead(to url: URL) {
         guard case .device(let device) = endpoint else {
-            return fail(L("Zum rohen Lesen bitte ein Greaseweazle auswählen."))
+            return fail(L("Zum rohen Lesen bitte ein Greaseweazle auswählen."), title: L("Keine Quelle gewählt"))
         }
         // An archive wants whole revolutions, bracketed by index pulses.
         let drive = drive.forArchive
@@ -476,7 +499,10 @@ final class AppModel {
         }
         reset(for: format)
 
-        run(L("Lese Flux roh von \(device.displayName) nach \(url.lastPathComponent) …")) { [drive] monitor in
+        run(
+            L("Lese Flux roh von \(device.displayName) nach \(url.lastPathComponent) …"),
+            failure: L("Lesen fehlgeschlagen")
+        ) { [drive] monitor in
             let hardware = try HardwareFlux(device, settings: drive)
             defer { hardware.close() }
             monitor.report(.log(hardware.device.summary))
@@ -511,10 +537,40 @@ final class AppModel {
         do {
             let result = try Filesystems.export(entries, of: volume, to: directory)
             info(L("\(result.written) Dateien nach \(directory.lastPathComponent) kopiert."))
-            if let failure = result.failureDescription { fail(failure) }
+            if let reason = result.failureDescription { fail(reason, title: L("Nicht alle Dateien exportiert")) }
         } catch {
-            fail(error.localizedDescription)
+            fail(error.localizedDescription, title: L("Nicht alle Dateien exportiert"))
         }
+    }
+
+    // MARK: The map without seeing it
+
+    /// The map in words, for VoiceOver: the track selected, then the whole.
+    var mapDescription: String {
+        guard !tracks.isEmpty else { return L("Leer") }
+        var parts: [String] = []
+        if let selection {
+            var text = L("Spur \(selection.cylinder), Seite \(selection.head)")
+            if let report = tracks[selection] {
+                text += ": " + L("\(report.goodSectors) von \(report.sectors.count) gut")
+            }
+            parts.append(text)
+        }
+        let bad = tracks.values.filter { !$0.isGood }.count
+        parts.append(bad == 0 ? L("Alle Spuren gut") : L("\(bad) Spuren mit Fehlern"))
+        return parts.joined(separator: ". ")
+    }
+
+    /// Selects a neighbouring track, or the same one on the other side.
+    func moveSelection(cylinders: Int, otherSide: Bool = false) {
+        let layout = shownFormat.layout
+        var location = selection ?? CylinderHead(0, 0)
+        if selection != nil {
+            location.cylinder = min(max(location.cylinder + cylinders, 0), layout.tracks - 1)
+            if otherSide { location.head = (location.head + 1) % layout.sides }
+        }
+        selection = location
+        selectedSector = nil
     }
 
     // MARK: Changing the files
@@ -554,15 +610,16 @@ final class AppModel {
 
     /// Applies a change to the files. All of it or none: if any step fails,
     /// the volume stays as it was.
-    private func edit(_ change: (any EditableVolume) throws -> any EditableVolume) -> Bool {
+    private func edit(_ name: String, _ change: (any EditableVolume) throws -> any EditableVolume) -> Bool {
         guard let current = editableVolume else { return false }
         do {
             let changed = try change(current)
-            undoStates.append(current.bytes)
+            undoStates.append(EditState(bytes: current.bytes, change: name))
+            redoStates = []
             show(changed)
             return true
         } catch {
-            fail(error.localizedDescription)
+            fail(error.localizedDescription, title: L("Dateien nicht geändert"))
             return false
         }
     }
@@ -600,33 +657,48 @@ final class AppModel {
             }
             return volume
         }
-        let done = edit { volume in
+        let done = edit(L("Hinzufügen")) { volume in
             try urls.reduce(volume) { try add($1, to: directory?.path, in: $0) }
         }
         if done { info(L("\(count) Dateien hinzugefügt. Frei: \((editableVolume?.freeBytes ?? 0) / 1024) kB")) }
     }
 
     func addDirectory(named name: String, to directory: FileEntry?) {
-        if edit({ try $0.addingDirectory(named: name, modified: Date(), in: directory) }) {
+        if edit(L("Neuer Ordner"), { try $0.addingDirectory(named: name, modified: Date(), in: directory) }) {
             info(L("Ordner \(name.uppercased()) angelegt."))
         }
     }
 
     func deleteFiles(_ entries: [FileEntry]) {
         guard !entries.isEmpty else { return }
-        if edit({ volume in try entries.reduce(volume) { try $0.deleting($1) } }) {
+        if edit(L("Löschen"), { volume in try entries.reduce(volume) { try $0.deleting($1) } }) {
             info(L("Gelöscht: \(entries.map(\.path).joined(separator: ", "))"))
         }
     }
 
     /// Takes back the last change to the files.
     func undoEdit() {
-        guard !isBusy, let bytes = undoStates.last,
-            let volume = Filesystems.open(bytes) as? any EditableVolume
-        else { return }
+        guard canUndo, let state = undoStates.last, let now = show(state) else { return }
         undoStates.removeLast()
+        redoStates.append(EditState(bytes: now, change: state.change))
+        info(L("Rückgängig gemacht: \(state.change)"))
+    }
+
+    /// Makes the change that was undone last once more.
+    func redoEdit() {
+        guard canRedo, let state = redoStates.last, let now = show(state) else { return }
+        redoStates.removeLast()
+        undoStates.append(EditState(bytes: now, change: state.change))
+        info(L("Wiederholt: \(state.change)"))
+    }
+
+    /// Goes to another state of the files; returns the image it replaced.
+    private func show(_ state: EditState) -> [UInt8]? {
+        guard let current = volume as? any EditableVolume,
+            let volume = Filesystems.open(state.bytes) as? any EditableVolume
+        else { return nil }
         show(volume)
-        info(L("Letzte Änderung widerrufen."))
+        return current.bytes
     }
 
     func saveImage(to url: URL) {
@@ -636,9 +708,10 @@ final class AppModel {
             // What is on show now is this file, changes included.
             openedImage = url
             undoStates = []
+            redoStates = []
             info(L("Abbild gesichert: \(url.lastPathComponent) (\(shownFormat.layout.totalBytes / 1024) kB)"))
         } catch {
-            fail(error.localizedDescription)
+            fail(error.localizedDescription, title: L("Abbild nicht gesichert"))
         }
     }
 
@@ -649,12 +722,13 @@ final class AppModel {
             return fail(
                 L("Dieser Flux wurde schnell gelesen und enthält keine ganzen Umdrehungen, wie SCP sie braucht. "
                     + "Bitte „Flux in Archivqualität lesen“ einschalten und erneut lesen, „Roh lesen“ verwenden "
-                    + "oder als .flux sichern."))
+                    + "oder als .flux sichern."),
+                title: L("Flux nicht gesichert"))
         }
         let flux = flux
         let density = drive.density
         let rotationNs = shownFormat.nominalRotationNs
-        run(L("Sichere Flux nach \(url.lastPathComponent) …")) { monitor in
+        run(L("Sichere Flux nach \(url.lastPathComponent) …"), failure: L("Flux nicht gesichert")) { monitor in
             let sink = try FluxFiles.openSink(url, density: density, rotationNs: rotationNs)
             for (index, (location, fluxmap)) in flux.sorted(by: { $0.key < $1.key }).enumerated() {
                 if monitor.isCancelled() { throw CancellationError() }

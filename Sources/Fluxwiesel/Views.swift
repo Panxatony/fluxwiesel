@@ -44,9 +44,6 @@ struct ContentView: View {
                         model.openedImage.map { L("\($0.lastPathComponent) auf Diskette oder in eine Flux-Datei schreiben") }
                             ?? L("Sektorabbild auf Diskette oder in eine Flux-Datei schreiben"))
                     .labelStyle(.titleAndIcon)
-            }
-            ToolbarSpacer(.fixed)
-            ToolbarItemGroup {
                 Button(L("Abbild sichern"), systemImage: "square.and.arrow.down.fill") { Panels.saveImage(model) }
                     .disabled(model.image == nil || model.isBusy)
                     .help(L("Dekodiertes Sektorabbild sichern (⌘S)"))
@@ -70,7 +67,7 @@ struct ContentView: View {
             }
         }
         .alert(
-            L("Fehler"), isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })
+            model.errorTitle, isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })
         ) {
             Button("OK") { model.errorMessage = nil }
         } message: {
@@ -249,6 +246,67 @@ extension SectorStatus {
         case .conflict: .purple
         }
     }
+
+    /// A sign for each kind of bad sector on the strip, for those who cannot
+    /// tell the colours apart.
+    func mark(in rect: CGRect) -> Path? {
+        let r = rect.insetBy(dx: rect.width * 0.25, dy: rect.height * 0.25)
+        var path = Path()
+        switch self {
+        case .ok: return nil
+        case .badChecksum:  // cross
+            path.move(to: CGPoint(x: r.minX, y: r.minY))
+            path.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+            path.move(to: CGPoint(x: r.maxX, y: r.minY))
+            path.addLine(to: CGPoint(x: r.minX, y: r.maxY))
+        case .dataMissing:  // bar
+            path.move(to: CGPoint(x: r.minX, y: r.midY))
+            path.addLine(to: CGPoint(x: r.maxX, y: r.midY))
+        case .conflict:  // two bars, two versions
+            for x in [r.minX, r.maxX] {
+                path.move(to: CGPoint(x: x, y: r.minY))
+                path.addLine(to: CGPoint(x: x, y: r.maxY))
+            }
+        case .missing:  // ring
+            path.addEllipse(in: r)
+        }
+        return path
+    }
+
+    /// The same on the disc, where a track is too narrow for signs.
+    var dash: [CGFloat] {
+        switch self {
+        case .ok: []
+        case .badChecksum: [4, 3]
+        case .dataMissing: [1.5, 3]
+        case .conflict: [9, 2, 2, 2]
+        case .missing: [1, 6]
+        }
+    }
+}
+
+/// A sector's status as the map draws it, for the legend.
+struct StatusSwatch: View {
+    var status: SectorStatus
+    var isRound: Bool
+
+    var body: some View {
+        Canvas { context, size in
+            let rect = CGRect(origin: .zero, size: size)
+            if isRound {
+                for y in stride(from: 1.5, to: size.height, by: 3) {
+                    var line = Path()
+                    line.move(to: CGPoint(x: 0, y: y))
+                    line.addLine(to: CGPoint(x: size.width, y: y))
+                    context.stroke(line, with: .color(status.color), style: StrokeStyle(lineWidth: 2, dash: status.dash))
+                }
+            } else {
+                context.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(status.color))
+                if let mark = status.mark(in: rect) { context.stroke(mark, with: .color(.white), lineWidth: 1.2) }
+            }
+        }
+        .frame(width: isRound ? 20 : 11, height: 11)
+    }
 }
 
 /// The sectors of the disk, coloured by how they read: either as a strip
@@ -266,13 +324,35 @@ struct DiskMapView: View {
     var body: some View {
         let layout = model.shownFormat.layout
         VStack(alignment: .leading, spacing: 6) {
-            if isRound { discs(layout) } else { strip(layout) }
+            Group {
+                if isRound { discs(layout) } else { strip(layout) }
+            }
+            .focusable()
+            .onMoveCommand { direction in
+                switch direction {
+                case .left: model.moveSelection(cylinders: -1)
+                case .right: model.moveSelection(cylinders: 1)
+                case .up, .down: model.moveSelection(cylinders: 0, otherSide: true)
+                default: break
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(L("Spurkarte"))
+            .accessibilityValue(model.mapDescription)
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: model.moveSelection(cylinders: 1)
+                case .decrement: model.moveSelection(cylinders: -1)
+                @unknown default: break
+                }
+            }
+            .accessibilityAction(named: L("Andere Seite")) { model.moveSelection(cylinders: 0, otherSide: true) }
             HStack(spacing: 14) {
                 ForEach([SectorStatus.ok, .badChecksum, .dataMissing, .conflict, .missing], id: \.self) { status in
                     Label {
                         Text(status.label)
                     } icon: {
-                        RoundedRectangle(cornerRadius: 2).fill(status.color).frame(width: 10, height: 10)
+                        StatusSwatch(status: status, isRound: isRound)
                     }
                 }
                 Spacer()
@@ -297,7 +377,11 @@ struct DiskMapView: View {
     }
 
     private func color(_ location: CylinderHead, row: Int) -> Color {
-        if let report = model.tracks[location] { report.sectors[row].status.color } else { .gray.opacity(0.18) }
+        status(location, row: row)?.color ?? .gray.opacity(0.18)
+    }
+
+    private func status(_ location: CylinderHead, row: Int) -> SectorStatus? {
+        model.tracks[location]?.sectors[row].status
     }
 
     private func strip(_ layout: DiskLayout) -> some View {
@@ -322,6 +406,9 @@ struct DiskMapView: View {
                             ).insetBy(dx: 0.5, dy: 0.5)
                             context.fill(
                                 Path(roundedRect: rect, cornerRadius: 1.5), with: .color(color(location, row: row)))
+                            if let mark = status(location, row: row)?.mark(in: rect) {
+                                context.stroke(mark, with: .color(.white), lineWidth: 1.2)
+                            }
                         }
                         if model.selection == location {
                             let frame = CGRect(x: x, y: top, width: cellWidth, height: bandHeight)
@@ -366,7 +453,10 @@ struct DiskMapView: View {
                                 center: middle, radius: r,
                                 startAngle: .degrees(Double(row) * sweep - 90 + 0.6),
                                 endAngle: .degrees(Double(row + 1) * sweep - 90 - 0.6), clockwise: false)
-                            context.stroke(arc, with: .color(color(location, row: row)), lineWidth: max(ring - 0.6, 0.5))
+                            context.stroke(
+                                arc, with: .color(color(location, row: row)),
+                                style: StrokeStyle(
+                                    lineWidth: max(ring - 0.6, 0.5), dash: status(location, row: row)?.dash ?? []))
                         }
                         if model.selection == location {
                             for edge in [r - ring / 2, r + ring / 2] {
@@ -652,8 +742,8 @@ struct FilesView: View {
                     .fixedSize()
                     Button(L("Widerrufen"), systemImage: "arrow.uturn.backward") { model.undoEdit() }
                         .labelStyle(.iconOnly)
-                        .disabled(!model.isModified || model.isBusy)
-                        .help(L("Letzte Änderung an den Dateien widerrufen"))
+                        .disabled(!model.canUndo)
+                        .help(L("Letzte Änderung an den Dateien widerrufen (⌘Z)"))
                     Button(L("Auswahl exportieren …")) { Panels.exportFiles(model, selected(in: volume.entries)) }
                         .disabled(selection.isEmpty)
                     Button(L("Alle exportieren …")) { Panels.exportFiles(model, volume.entries) }

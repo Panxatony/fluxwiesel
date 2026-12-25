@@ -320,8 +320,6 @@ extension L10n {
             "Save the flux read last as .scp or .flux",
         "Laufenden Vorgang abbrechen (⌘.)":
             "Cancel the running operation (⌘.)",
-        "Fehler":
-            "Error",
         "%@ von %@ gut":
             "%@ of %@ good",
         "Quelle / Ziel":
@@ -494,8 +492,6 @@ extension L10n {
             "Image opened: %@ (%@, %@ kB)",
         "Abbild oder Flux-Datei öffnen":
             "Open image or flux file",
-        "Abbild öffnen …":
-            "Open Image …",
         "Öffnen":
             "Open",
         "Sektorabbild (.adf, .img, .st) oder Flux-Datei (.scp, .flux) öffnen und ansehen, ohne etwas zu schreiben (⌘O)":
@@ -550,22 +546,12 @@ extension L10n {
             "Folder %@ created.",
         "Gelöscht: %@":
             "Deleted: %@",
-        "Letzte Änderung widerrufen.":
-            "Last change undone.",
-        "Änderungen an %@ verwerfen?":
-            "Discard the changes to %@?",
-        "Die Änderungen an den Dateien sind noch nicht als Abbild gesichert.":
-            "The changes to the files have not been saved as an image yet.",
-        "Verwerfen":
-            "Discard",
         "Dateien und Ordner hinzufügen":
             "Add files and folders",
         "Hinzufügen":
             "Add",
         "Dateien hinzufügen …":
             "Add Files …",
-        "Letzte Änderung widerrufen":
-            "Undo Last Change",
         "Dateien hinzufügen":
             "Add Files",
         "Dateien und Ordner vom Mac nach %@ kopieren":
@@ -582,8 +568,6 @@ extension L10n {
             "Delete the selection from the volume (⌫)",
         "Widerrufen":
             "Undo",
-        "Letzte Änderung an den Dateien widerrufen":
-            "Undo the last change to the files",
         "Name":
             "Name",
         "Anlegen":
@@ -612,13 +596,65 @@ extension L10n {
             "Missing sectors are filled with zeros, damaged ones saved as they were read. The file will not show it later.",
         "Trotzdem sichern":
             "Save Anyway",
-        "Laufenden Vorgang abbrechen und beenden?":
-            "Stop the running operation and quit?",
         "%@\n\nWird gerade geschrieben, bleibt die Diskette oder Datei unvollständig.":
             "%@\n\nIf something is being written, the disk or file stays incomplete.",
-        "Weiterarbeiten":
-            "Keep Working",
-        "Abbrechen und beenden":
-            "Stop and Quit",
+        "Keine Quelle gewählt":
+            "No Source Selected",
+        "Format nicht erkannt":
+            "Format Not Detected",
+        "Lesen fehlgeschlagen":
+            "Reading Failed",
+        "Nachlesen fehlgeschlagen":
+            "Re-reading Failed",
+        "Abbild nicht geöffnet":
+            "Image Not Opened",
+        "Schreiben fehlgeschlagen":
+            "Writing Failed",
+        "Messen fehlgeschlagen":
+            "Measuring Failed",
+        "Nicht alle Dateien exportiert":
+            "Not All Files Exported",
+        "Dateien nicht geändert":
+            "Files Not Changed",
+        "Abbild nicht gesichert":
+            "Image Not Saved",
+        "Flux nicht gesichert":
+            "Flux Not Saved",
+        "Widerrufen: %@":
+            "Undo %@",
+        "Rückgängig gemacht: %@":
+            "Undone: %@",
+        "Wiederholt: %@":
+            "Redone: %@",
+        "Wiederholen: %@":
+            "Redo %@",
+        "Wiederholen":
+            "Redo",
+        "Letzte Änderung an den Dateien widerrufen (⌘Z)":
+            "Undo the last change to the files (⌘Z)",
+        "Öffnen …":
+            "Open …",
+        "Änderungen an %@ sichern?":
+            "Save the changes to %@?",
+        "Ungesicherte Änderungen gehen verloren.":
+            "Unsaved changes will be lost.",
+        "Sichern …":
+            "Save …",
+        "Nicht sichern":
+            "Don’t Save",
+        "Trotz des laufenden Vorgangs beenden?":
+            "Quit while an operation is running?",
+        "Beenden":
+            "Quit",
+        "Spurkarte":
+            "Track map",
+        "Andere Seite":
+            "Other side",
+        "Leer":
+            "Empty",
+        "Alle Spuren gut":
+            "All tracks good",
+        "%@ Spuren mit Fehlern":
+            "%@ tracks with errors",
     ]
 }

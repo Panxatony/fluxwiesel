@@ -61,7 +61,7 @@ private func modelWithBadTrack() async throws -> AppModel {
     for location in format.layout.logicalLocations {
         result.update(with: report(location, location == CylinderHead(1, 0) ? .missing : .ok))
     }
-    model.run("read") { [result] monitor in
+    model.run("read", failure: "") { [result] monitor in
         result.tracks.forEach { monitor.report(.track($0)) }
         return .read(result)
     }
@@ -73,7 +73,7 @@ private func modelWithBadTrack() async throws -> AppModel {
     let model = try await modelWithBadTrack()
     #expect(model.badSectors == 9)
     #expect(model.badImageSectors == 9)
-    model.run("reread", use: .merge) { monitor in
+    model.run("reread", failure: "", use: .merge) { monitor in
         monitor.report(.track(report(CylinderHead(1, 0), .ok)))
         throw CancellationError()
     }
@@ -87,7 +87,7 @@ private func modelWithBadTrack() async throws -> AppModel {
 @Test @MainActor func detectingAnotherDiskLeavesTheOneOnShow() async throws {
     let model = try await modelWithBadTrack()
     let before = model.tracks.count
-    model.run("detect", use: .ignore) { monitor in
+    model.run("detect", failure: "", use: .ignore) { monitor in
         monitor.report(.flux(CylinderHead(0, 0), Fluxmap(bytes: [0x90])))
         monitor.report(.track(report(CylinderHead(0, 0), .missing)))
         return .done("done")
@@ -150,4 +150,80 @@ func everythingFitsTheSmallestWindow(round: Bool) async throws {
     // 640 points less the title bar; more would cut off the end of the log.
     let room = CGSize(width: 740, height: 580)
     #expect(NSHostingController(rootView: view).sizeThatFits(in: room).height <= room.height)
+}
+
+// MARK: - Apple's Human Interface Guidelines
+
+@Test @MainActor func alertsAreSafeToAnswerByKey() {
+    let model = AppModel(findsDevices: false)
+    // Return saves; Escape cancels; losing the changes takes a click.
+    let unsaved = Panels.unsavedAlert(model).buttons
+    #expect(unsaved.map(\.keyEquivalent) == ["\r", "\u{1b}", ""])
+    #expect(unsaved.map(\.hasDestructiveAction) == [false, false, true])
+    // Breaking off an operation is no default at all.
+    #expect(Panels.interruptAlert(model).buttons.map(\.keyEquivalent) == ["", "\u{1b}"])
+}
+
+@Test @MainActor func changesAreUndoneAndRedone() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).img")
+    defer { try? FileManager.default.removeItem(at: url) }
+    // An empty FAT12 disk of 720 kB.
+    var disk = [UInt8](repeating: 0, count: 737_280)
+    disk.replaceSubrange(
+        0..<28, with: [0xeb, 0x3c, 0x90] + Array("MSDOS5.0".utf8)
+            + [0, 2, 2, 1, 0, 2, 0x70, 0, 0xa0, 5, 0xf9, 3, 0, 9, 0, 2, 0])
+    disk.replaceSubrange(510..<512, with: [0x55, 0xaa])
+    for fat in [512, 512 * 4] { disk.replaceSubrange(fat..<(fat + 3), with: [0xf9, 0xff, 0xff]) }
+    try Data(disk).write(to: url)
+
+    let model = AppModel(findsDevices: false)
+    model.openImage(url)
+    let names = { model.volume?.entries.map(\.name) ?? [] }
+    model.addDirectory(named: "one", to: nil)
+    model.addDirectory(named: "two", to: nil)
+    #expect(names() == ["ONE", "TWO"])
+    model.undoEdit()
+    model.undoEdit()
+    #expect(names().isEmpty)
+    #expect(!model.isModified && !model.canUndo && model.canRedo)
+    model.redoEdit()
+    #expect(names() == ["ONE"])
+    #expect(model.isModified)
+    model.redoEdit()
+    #expect(names() == ["ONE", "TWO"])
+    // A new change leaves nothing to redo.
+    model.undoEdit()
+    model.addDirectory(named: "three", to: nil)
+    #expect(names() == ["ONE", "THREE"])
+    #expect(!model.canRedo)
+}
+
+@Test @MainActor func failuresSayWhatDidNotWork() async throws {
+    let model = AppModel(findsDevices: false)
+    model.run("write", failure: "Writing Failed") { _ in throw FluxError("No index") }
+    try await finish(model)
+    #expect(model.errorTitle == "Writing Failed")
+    #expect(model.errorMessage == "No index")
+}
+
+@Test @MainActor func mapCanBeReadAndMovedWithoutSeeingIt() async throws {
+    let model = try await modelWithBadTrack()
+    model.selection = CylinderHead(0, 0)
+    model.moveSelection(cylinders: -1)
+    #expect(model.selection == CylinderHead(0, 0))
+    model.moveSelection(cylinders: 1)
+    #expect(model.selection == CylinderHead(1, 0))
+    L10n.with(.english) {
+        #expect(model.mapDescription == "Track 1, side 0: 0 of 9 good. 1 tracks with errors")
+    }
+    model.moveSelection(cylinders: 0, otherSide: true)
+    #expect(model.selection == CylinderHead(1, 1))
+}
+
+@Test func badSectorsDifferInMoreThanColour() {
+    let bad: [SectorStatus] = [.badChecksum, .dataMissing, .conflict, .missing]
+    let cell = CGRect(x: 0, y: 0, width: 10, height: 10)
+    #expect(Set(bad.compactMap { $0.mark(in: cell)?.description }).count == bad.count)
+    #expect(Set(bad.map(\.dash)).count == bad.count)
+    #expect(SectorStatus.ok.mark(in: cell) == nil && SectorStatus.ok.dash.isEmpty)
 }

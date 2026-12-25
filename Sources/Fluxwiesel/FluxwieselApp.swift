@@ -27,54 +27,77 @@ struct FluxwieselApp: App {
                 .id(language)
                 .onAppear { connectDelegate() }
         }
+        // Wide enough for the whole toolbar; narrower, it overflows.
+        .defaultSize(width: 1400, height: 820)
         Settings {
             SettingsView()
                 .environment(model)
                 .id(language)
         }
         .commands {
-            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .newItem) {
+                Button(L("Öffnen …")) { Panels.openImage(model) }
+                    .keyboardShortcut("o")
+                    .disabled(model.isBusy)
+            }
+            CommandGroup(after: .saveItem) {
+                Button(L("Abbild sichern …")) { Panels.saveImage(model) }
+                    .keyboardShortcut("s")
+                    .disabled(model.image == nil || model.isBusy)
+                Button(L("Flux sichern …")) { Panels.saveFlux(model) }
+                    .disabled(!model.hasFlux || model.isBusy)
+                Divider()
+                Button(L("Alle Dateien exportieren …")) { Panels.exportFiles(model, model.volume?.entries ?? []) }
+                    .disabled(model.volume == nil || model.isBusy)
+            }
+            CommandGroup(replacing: .undoRedo) {
+                Button(model.undoStates.last.map { L("Widerrufen: \($0.change)") } ?? L("Widerrufen")) {
+                    if let text = Self.editedText { text.undo() } else { model.undoEdit() }
+                }
+                .keyboardShortcut("z")
+                .disabled(!model.canUndo)
+                Button(model.redoStates.last.map { L("Wiederholen: \($0.change)") } ?? L("Wiederholen")) {
+                    if let text = Self.editedText { text.redo() } else { model.redoEdit() }
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!model.canRedo)
+            }
+            SidebarCommands()
             CommandMenu(L("Diskette")) {
                 Button(L("Format erkennen")) { model.detectFormat() }
-                    .keyboardShortcut("e")
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
                     .disabled(model.isBusy || model.endpoint == nil)
                 Button(L("Lesen")) { Panels.read(model) }
                     .keyboardShortcut("r")
                     .disabled(model.isBusy || model.endpoint == nil)
-                Button(L("Roh lesen und als Flux sichern …")) { Panels.rawRead(model) }
-                    .keyboardShortcut("r", modifiers: [.command, .option])
-                    .disabled(model.isBusy || !model.isDeviceSelected)
                 Button(L("Fehlerhafte Spuren nachlesen")) { model.rereadBadTracks() }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                     .disabled(model.isBusy || !model.canReread)
-                Button(L("Abbild öffnen …")) { Panels.openImage(model) }
-                    .keyboardShortcut("o")
-                    .disabled(model.isBusy)
+                Button(L("Roh lesen und als Flux sichern …")) { Panels.rawRead(model) }
+                    .keyboardShortcut("r", modifiers: [.command, .option])
+                    .disabled(model.isBusy || !model.isDeviceSelected)
+                Divider()
+                // No shortcut: it overwrites a disk.
                 Button(L("Abbild schreiben …")) { Panels.writeDisk(model) }
-                    .keyboardShortcut("w", modifiers: [.command, .shift])
                     .disabled(model.isBusy)
-                Button(L("Stopp")) { model.stop() }
-                    .keyboardShortcut(".")
-                    .disabled(!model.isBusy)
-                Divider()
-                Button(L("Abbild sichern …")) { Panels.saveImage(model) }
-                    .keyboardShortcut("s")
-                    .disabled(model.image == nil || model.isBusy)
-                Button(L("Alle Dateien exportieren …")) { Panels.exportFiles(model, model.volume?.entries ?? []) }
-                    .disabled(model.volume == nil || model.isBusy)
-                Button(L("Flux sichern …")) { Panels.saveFlux(model) }
-                    .disabled(!model.hasFlux || model.isBusy)
-                Divider()
                 Button(L("Dateien hinzufügen …")) { Panels.addFiles(model, to: nil) }
                     .disabled(model.editableVolume == nil)
-                Button(L("Letzte Änderung widerrufen")) { model.undoEdit() }
-                    .disabled(!model.isModified || model.isBusy)
                 Divider()
                 Button(L("Umdrehungszeit messen")) { model.measureSpeed() }
                     .disabled(model.isBusy || !model.isDeviceSelected)
                 Button(L("Geräte neu suchen")) { model.refreshDevices() }
+                Divider()
+                Button(L("Stopp")) { model.stop() }
+                    .keyboardShortcut(".")
+                    .disabled(!model.isBusy)
             }
         }
+    }
+
+    /// The undo manager of a text field being typed in, which undo then means.
+    private static var editedText: UndoManager? {
+        guard let text = NSApp.keyWindow?.firstResponder as? NSTextView, text.isEditable else { return nil }
+        return text.undoManager
     }
 }
 
@@ -138,16 +161,35 @@ enum Panels {
         if let url = open(L("Abbild oder Flux-Datei öffnen"), types: [.data]) { model.openImage(url) }
     }
 
-    /// Asks before something replaces an image whose changes are unsaved.
+    /// Offers to save an image with unsaved changes before something replaces
+    /// it. False if that is not to happen after all.
     static func mayDiscardChanges(_ model: AppModel) -> Bool {
         guard model.isModified else { return true }
+        switch unsavedAlert(model).runModal() {
+        case .alertFirstButtonReturn:
+            saveImage(model)
+            return !model.isModified  // still so if saving was cancelled or failed
+        case .alertThirdButtonReturn: return true
+        default: return false
+        }
+    }
+
+    static func unsavedAlert(_ model: AppModel) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = L("Änderungen an \(model.openedImage?.lastPathComponent ?? L("Abbild")) verwerfen?")
-        alert.informativeText = L("Die Änderungen an den Dateien sind noch nicht als Abbild gesichert.")
-        alert.addButton(withTitle: L("Verwerfen"))
-        alert.addButton(withTitle: L("Abbrechen"))
-        return alert.runModal() == .alertFirstButtonReturn
+        alert.messageText = L("Änderungen an \(model.openedImage?.lastPathComponent ?? L("Abbild")) sichern?")
+        alert.informativeText = L("Ungesicherte Änderungen gehen verloren.")
+        alert.addButton(withTitle: L("Sichern …"))
+        addCancel(to: alert)
+        let discard = alert.addButton(withTitle: L("Nicht sichern"))
+        discard.hasDestructiveAction = true
+        return alert
+    }
+
+    /// The button that leaves everything as it is, on Escape. Never the one
+    /// for Return: Apple's guidelines want an alert read, not waved away.
+    private static func addCancel(to alert: NSAlert) {
+        alert.addButton(withTitle: L("Abbrechen")).keyEquivalent = "\u{1b}"
     }
 
     /// Asks before an image with holes is passed off as a whole one.
@@ -160,20 +202,26 @@ enum Panels {
         alert.informativeText =
             L("Fehlende Sektoren werden mit Nullen gefüllt, beschädigte so gesichert, wie sie gelesen wurden. Der Datei sieht man das später nicht an.")
         alert.addButton(withTitle: L("Trotzdem sichern"))
-        alert.addButton(withTitle: L("Abbrechen"))
+        addCancel(to: alert)
         return alert.runModal() == .alertFirstButtonReturn
     }
 
     /// Asks before quitting in the middle of an operation.
     static func mayInterrupt(_ model: AppModel) -> Bool {
+        interruptAlert(model).runModal() == .alertFirstButtonReturn
+    }
+
+    static func interruptAlert(_ model: AppModel) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = L("Laufenden Vorgang abbrechen und beenden?")
+        alert.messageText = L("Trotz des laufenden Vorgangs beenden?")
         alert.informativeText =
             L("\(model.activity)\n\nWird gerade geschrieben, bleibt die Diskette oder Datei unvollständig.")
-        alert.addButton(withTitle: L("Weiterarbeiten"))
-        alert.addButton(withTitle: L("Abbrechen und beenden"))
-        return alert.runModal() == .alertSecondButtonReturn
+        let quit = alert.addButton(withTitle: L("Beenden"))
+        quit.hasDestructiveAction = true
+        quit.keyEquivalent = ""
+        addCancel(to: alert)
+        return alert
     }
 
     static func read(_ model: AppModel) {
@@ -219,7 +267,7 @@ enum Panels {
                 alert.informativeText += L("\n\nAchtung: \(warning)")
             }
             alert.addButton(withTitle: L("Schreiben"))
-            alert.addButton(withTitle: L("Abbrechen"))
+            addCancel(to: alert)
             guard alert.runModal() == .alertFirstButtonReturn else { return }
             model.writeDisk(source, to: .device(info))
         } else if let fluxURL = save(L("Flux-Datei als Ziel (.scp oder .flux)"), name: "disk.scp") {
