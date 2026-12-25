@@ -1,5 +1,7 @@
+import AppKit
 import FluxHardware
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import FluxCore
@@ -131,4 +133,21 @@ private func modelWithBadTrack() async throws -> AppModel {
     model.chosenLanguage = nil
     #expect(L10n.language == .system)
     #expect(defaults.string(forKey: "language") == nil)
+}
+
+// MARK: - Layout
+
+@Test(arguments: [false, true]) @MainActor
+func everythingFitsTheSmallestWindow(round: Bool) async throws {
+    let name = "fluxwiesel-tests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: name))
+    defer { defaults.removePersistentDomain(forName: name) }
+    defaults.set(round, forKey: "roundDiskMap")
+    defaults.set(true, forKey: "showsLog")
+    let model = try await modelWithBadTrack()
+    let view = DiskView().environment(model).defaultAppStorage(defaults)
+
+    // 640 points less the title bar; more would cut off the end of the log.
+    let room = CGSize(width: 740, height: 580)
+    #expect(NSHostingController(rootView: view).sizeThatFits(in: room).height <= room.height)
 }

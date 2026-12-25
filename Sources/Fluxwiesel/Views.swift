@@ -12,28 +12,9 @@ struct ContentView: View {
             SettingsSidebar()
                 .navigationSplitViewColumnWidth(min: 260, ideal: 290, max: 360)
         } detail: {
-            VStack(spacing: 0) {
-                // The map is an overview, so it stays a strip; what is on
-                // the disk gets the room.
-                DiskMapView()
-                Divider()
-                VStack(spacing: 0) {
-                    Picker(L("Ansicht"), selection: $model.showsFiles) {
-                        Text(L("Spur")).tag(false)
-                        Text(L("Dateien")).tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
-                    .padding(.top, 10)
-                    if model.showsFiles { FilesView() } else { TrackDetailView() }
-                }
-                .frame(minHeight: 220, maxHeight: .infinity)
-                Divider()
-                LogPanel()
-            }
-            .navigationTitle(model.openedImage?.lastPathComponent ?? model.endpoint?.label ?? L("Fluxwiesel"))
-            .navigationSubtitle(model.isBusy ? model.activity : summary)
+            DiskView()
+                .navigationTitle(model.openedImage?.lastPathComponent ?? model.endpoint?.label ?? L("Fluxwiesel"))
+                .navigationSubtitle(model.isBusy ? model.activity : summary)
         }
         .toolbar {
             // Reading: the things done most.
@@ -97,10 +78,43 @@ struct ContentView: View {
         }
     }
 
+    /// Short, as the title bar has little room beside the buttons; the format
+    /// is in the sidebar.
     private var summary: String {
         guard !model.tracks.isEmpty else { return model.format.summary }
         let total = model.tracks.values.reduce(0) { $0 + $1.sectors.count }
-        return L("\(model.shownFormat.name): \(total - model.badSectors) von \(total) Sektoren in Ordnung")
+        return L("\(total - model.badSectors) von \(total) gut")
+    }
+}
+
+// MARK: - Disk
+
+/// Everything about the disk on show: map, track or files, log.
+struct DiskView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        VStack(spacing: 0) {
+            // The map is an overview, so it stays a strip; what is on
+            // the disk gets the room.
+            DiskMapView()
+            Divider()
+            VStack(spacing: 0) {
+                Picker(L("Ansicht"), selection: $model.showsFiles) {
+                    Text(L("Spur")).tag(false)
+                    Text(L("Dateien")).tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .padding(.top, 10)
+                if model.showsFiles { FilesView() } else { TrackDetailView() }
+            }
+            .frame(minHeight: 170, maxHeight: .infinity)
+            Divider()
+            LogPanel()
+        }
     }
 }
 
@@ -277,7 +291,9 @@ struct DiskMapView: View {
             .foregroundStyle(.secondary)
         }
         .padding(12)
-        .frame(height: isRound ? 300 : 150)
+        // The discs shrink in a small window; otherwise the log below would be
+        // pushed out of it.
+        .frame(minHeight: isRound ? 180 : 150, maxHeight: isRound ? 300 : 150)
     }
 
     private func color(_ location: CylinderHead, row: Int) -> Color {
@@ -551,7 +567,7 @@ struct LogPanel: View {
             .help(L("Protokoll ein- oder ausklappen"))
             if isExpanded {
                 LogView()
-                    .frame(height: 190)
+                    .frame(minHeight: 100, maxHeight: 190)
             }
         }
     }
@@ -574,7 +590,10 @@ struct LogView: View {
                 .font(.callout)
                 .id(entry.id)
             }
-            .onChange(of: model.log.count) {
+            // On appearing as well as with every new entry. The list has to lay
+            // out the new row first, or it stops short of it.
+            .task(id: model.log.count) {
+                try? await Task.sleep(for: .milliseconds(50))
                 if let last = model.log.last { proxy.scrollTo(last.id, anchor: .bottom) }
             }
             .overlay {

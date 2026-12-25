@@ -322,8 +322,8 @@ extension L10n {
             "Cancel the running operation (⌘.)",
         "Fehler":
             "Error",
-        "%@: %@ von %@ Sektoren in Ordnung":
-            "%@: %@ of %@ sectors good",
+        "%@ von %@ gut":
+            "%@ of %@ good",
         "Quelle / Ziel":
             "Source / Destination",
         "Gerät":
