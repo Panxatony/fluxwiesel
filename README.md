@@ -106,8 +106,8 @@ The current support state is as follows.
 - 🧪 means tested only against synthetic flux: the encoder's output is decoded again in the
   tests. Nobody has yet tried it on a physical disk.
 
-If a filesystem is listed, the app and `fluxwiesel-cli ls` can show and copy out the files
-(read-only).
+If a filesystem is listed, the app and `fluxwiesel-cli ls` can show and copy out the files; the app
+can also change FAT12 volumes.
 
 | Format | Description | Read? | Write? | Filesystem? |
 |:-------|:------------|:-----:|:------:|:------------|

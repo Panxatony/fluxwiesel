@@ -13,7 +13,7 @@
 # VERSION         release name, default below; the bundle gets it without suffix
 set -eu
 cd "$(dirname "$0")/.."
-VERSION="${VERSION:-0.5.0}"
+VERSION="${VERSION:-0.6.0}"
 # Apple allows only digits and dots in the bundle version.
 BUNDLE_VERSION="${VERSION%%-*}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
